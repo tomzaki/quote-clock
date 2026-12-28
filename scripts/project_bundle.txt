@@ -1,0 +1,5814 @@
+# PROJECT BUNDLE
+# Root: quote_clock
+# Files included (30):
+#   - CMakeLists.txt
+#   - alarm_audio.c
+#   - alarm_audio.h
+#   - board_pins.h
+#   - buttons.c
+#   - buttons.h
+#   - config_store.c
+#   - config_store.h
+#   - epd_gfx.c
+#   - epd_gfx.h
+#   - main.c
+#   - menu.c
+#   - menu.h
+#   - quote_render.c
+#   - quote_render.h
+#   - rtc_ds3231.c
+#   - rtc_ds3231.h
+#   - serial_cli.c
+#   - serial_cli.h
+#   - ssd1683.c
+#   - ssd1683.h
+#   - quote-clock/app.js
+#   - quote-clock/epd_renderer.js
+#   - quote-clock/index.html
+#   - quote-clock/serial_protocol.js
+#   - quote-clock/styles.css
+#   - quote-clock/time_utils.js
+#   - songs/song_registry.c
+#   - songs/song_registry.h
+#   - songs/song_types.h
+
+============================================================
+
+=== FILE: CMakeLists.txt ===
+# Generated Cmake Pico project file
+
+cmake_minimum_required(VERSION 3.13)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Initialise pico_sdk from installed location
+# (note this can come from environment, CMake cache etc)
+
+# == DO NOT EDIT THE FOLLOWING LINES for the Raspberry Pi Pico VS Code Extension to work ==
+if(WIN32)
+    set(USERHOME $ENV{USERPROFILE})
+else()
+    set(USERHOME $ENV{HOME})
+endif()
+set(sdkVersion 2.3.1)
+set(toolchainVersion 15_2_Rel1)
+set(picotoolVersion 2.3.1)
+set(picoVscode ${USERHOME}/.pico-sdk/cmake/pico-vscode.cmake)
+if (EXISTS ${picoVscode})
+    include(${picoVscode})
+endif()
+# ====================================================================================
+set(PICO_BOARD adafruit_feather_rp2040 CACHE STRING "Board type")
+
+# Pull in Raspberry Pi Pico SDK (must be before project)
+include(pico_sdk_import.cmake)
+
+project(quote_clock C CXX ASM)
+
+# Initialise the Raspberry Pi Pico SDK
+pico_sdk_init()
+
+option(AAA_DISPLAY_MODE_GDEY042T81 "Build for B/W fast-refresh GDEY042T81 display" ON)
+
+# Add executable. Default name is the project name, version 0.1
+add_executable(quote_clock
+    main.c
+    config_store.c
+    rtc_ds3231.c
+    songs/song_registry.c
+    alarm_audio.c
+    quote_render.c
+    serial_cli.c
+    ssd1683.c
+    epd_gfx.c
+    buttons.c
+    menu.c
+    stdio_usb_descriptors.c
+)
+
+pico_set_program_name(quote_clock "quote_clock")
+pico_set_program_version(quote_clock "0.2")
+
+# Modify the below lines to enable/disable output over UART/USB
+pico_enable_stdio_uart(quote_clock 0)
+pico_enable_stdio_usb(quote_clock 1)
+
+# Add the standard library to the build
+target_link_libraries(quote_clock
+        pico_stdlib
+        pico_rand
+        hardware_spi
+        hardware_dma
+        hardware_i2c
+        hardware_adc
+        hardware_pwm
+        hardware_gpio
+        hardware_sync
+        hardware_clocks
+        hardware_pll
+        hardware_xosc
+        hardware_watchdog
+        hardware_irq
+        hardware_flash
+)
+
+# Add the standard include files to the build
+target_include_directories(quote_clock PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}
+        ${CMAKE_CURRENT_LIST_DIR}/generated_headers
+)
+
+target_compile_definitions(quote_clock PRIVATE
+    PICO_STDIO_USB_USE_DEFAULT_DESCRIPTORS=0
+    DISPLAY_MODE_GDEY042T81=$<IF:$<BOOL:${AAA_DISPLAY_MODE_GDEY042T81}>,1,0>
+)
+
+pico_add_extra_outputs(quote_clock)
+=== END FILE: CMakeLists.txt ===
+
+=== FILE: alarm_audio.c ===
+#include "alarm_audio.h"
+#include "board_pins.h"
+#include "config_store.h"
+#include "songs/notes.h"
+#include "songs/song_registry.h"
+
+#include "pico/stdlib.h"
+#include "pico/time.h"
+#include "hardware/gpio.h"
+#include "hardware/pwm.h"
+
+static const uint BUZZ_PINS[4] = { PIN_BUZZ_MEL, PIN_BUZZ_C1, PIN_BUZZ_C2, PIN_BUZZ_C3 };
+
+static const song_t *s_song       = NULL;
+static uint8_t       s_loops_left = 0;
+static uint8_t       s_volume_pct = 100;
+static size_t        s_row_idx    = 0;
+static uint16_t      s_elapsed_ms = 0;
+static bool          s_playing    = false;
+static alarm_id_t    s_alarm_id   = -1;
+
+static uint16_t      s_active_hz[4] = { 0, 0, 0, 0 };
+
+static uint8_t scale_voice_volume(uint8_t base_vol, uint8_t master_pct) {
+    if (master_pct > 100) master_pct = 100;
+    return (uint8_t)(((uint16_t)base_vol * master_pct) / 100u);
+}
+
+static void pwm_set_freq_vol(uint gpio, uint32_t freq_hz, uint8_t volume) {
+    uint slice = pwm_gpio_to_slice_num(gpio);
+    uint chan  = pwm_gpio_to_channel(gpio);
+    if (freq_hz == 0 || freq_hz >= 20000 || volume == 0) {
+        pwm_set_chan_level(slice, chan, 0);
+        return;
+    }
+    if (volume > 100) volume = 100;
+
+    float divider = (freq_hz < 125) ? 250.0f : 16.0f;
+    uint32_t period = (uint32_t)((125000000.0f / divider) / (float)freq_hz);
+    if (period > 65536) period = 65536;
+    if (period < 2)     period = 2;
+
+    uint32_t level = (period * volume) / 200; // 0..100 -> 0..50% duty cycle
+    pwm_set_clkdiv(slice, divider);
+    pwm_set_wrap(slice, (uint16_t)(period - 1));
+    pwm_set_chan_level(slice, chan, (uint16_t)level);
+    pwm_set_enabled(slice, true);
+}
+
+static void apply_row(const tracker_row_t *row) {
+    for (int v = 0; v < 4; v++) {
+        uint16_t note = row->v[v];
+        if (note == HOLD) {
+            continue;
+        }
+        s_active_hz[v] = note;
+        uint8_t vol = scale_voice_volume(s_song->voice_vol[v], s_volume_pct);
+        pwm_set_freq_vol(BUZZ_PINS[v], note, vol);
+    }
+}
+
+static void mute_staccato_gaps(size_t next_row_idx) {
+    const tracker_row_t *next = &s_song->rows[next_row_idx];
+    for (int v = 0; v < 4; v++) {
+        uint16_t gap = s_song->voice_gap_ms[v];
+        if (gap == 0) continue;
+        if (next->v[v] != HOLD && s_active_hz[v] != 0) {
+            pwm_set_freq_vol(BUZZ_PINS[v], 0, 0);
+        }
+    }
+}
+
+static uint16_t song_max_gap(const song_t *song)
+{ 
+    uint16_t max_gap = 0;
+
+    for (int v = 0; v < 4; v++) {
+        if (song->voice_gap_ms[v] > max_gap) max_gap = song->voice_gap_ms[v];
+    }
+
+    return max_gap;
+}
+
+static int64_t tracker_tick_cb(alarm_id_t id, void *user_data) {
+    (void)id;
+    (void)user_data;
+
+    if (!s_playing || !s_song) return 0;
+
+    if (gpio_get(PIN_SNOOZE)) {
+        alarm_audio_stop();
+        return 0;
+    }
+
+    uint16_t max_gap = song_max_gap(s_song);
+
+    if (s_elapsed_ms == 0 && max_gap > 0 && max_gap < s_song->step_ms) {
+        s_elapsed_ms = s_song->step_ms - max_gap;
+        size_t nr = (s_row_idx + 1 < s_song->row_count) ? (s_row_idx + 1) : 0;
+        mute_staccato_gaps(nr);
+        return (int64_t)max_gap * 1000;
+    }
+
+    s_elapsed_ms = 0;
+    s_row_idx++;
+    if (s_row_idx >= s_song->row_count) {
+        s_row_idx = 0;
+        if (s_loops_left <= 1) {
+            alarm_audio_stop();
+            return 0;
+        }
+        s_loops_left--;
+    }
+
+    apply_row(&s_song->rows[s_row_idx]);
+    uint16_t next_delay = (max_gap > 0 && max_gap < s_song->step_ms)
+                              ? (s_song->step_ms - max_gap)
+                              : s_song->step_ms;
+    return (int64_t)next_delay * 1000;
+}
+
+void alarm_audio_stop(void) {
+    s_playing = false;
+    if (s_alarm_id >= 0) {
+        cancel_alarm(s_alarm_id);
+        s_alarm_id = -1;
+    }
+    for (int i = 0; i < 4; i++) {
+        pwm_set_freq_vol(BUZZ_PINS[i], 0, 0);
+        pwm_set_enabled(pwm_gpio_to_slice_num(BUZZ_PINS[i]), false);
+        s_active_hz[i] = 0;
+    }
+}
+
+bool alarm_audio_is_playing(void) {
+    return s_playing;
+}
+
+void alarm_audio_play(uint8_t loops, uint8_t song_idx, uint8_t volume_pct) {
+    size_t idx = (song_idx < SONG_COUNT) ? (size_t)song_idx : 0u;
+    const song_t *song = SONG_LIST[idx].song;
+
+    alarm_audio_stop();
+    if (!song || song->row_count == 0 || loops == 0) return;
+
+    for (int i = 0; i < 4; i++) {
+        gpio_set_function(BUZZ_PINS[i], GPIO_FUNC_PWM);
+        s_active_hz[i] = 0;
+    }
+
+    s_song       = song;
+    s_loops_left = loops;
+    s_volume_pct = (volume_pct > 100) ? 100 : volume_pct;
+    s_row_idx    = 0;
+    s_elapsed_ms = 0;
+    s_playing    = true;
+
+    apply_row(&s_song->rows[0]);
+
+    uint16_t max_gap = song_max_gap(s_song);
+    uint16_t first_delay = (max_gap > 0 && max_gap < s_song->step_ms)
+                               ? (s_song->step_ms - max_gap)
+                               : s_song->step_ms;
+    s_alarm_id = add_alarm_in_ms(first_delay, tracker_tick_cb, NULL, true);
+
+}
+=== END FILE: alarm_audio.c ===
+
+=== FILE: alarm_audio.h ===
+#pragma once
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "songs/song_types.h"
+
+void alarm_audio_stop(void);
+bool alarm_audio_is_playing(void);
+
+void alarm_audio_play(uint8_t loops, uint8_t song_idx, uint8_t volume_pct);
+=== END FILE: alarm_audio.h ===
+
+=== FILE: board_pins.h ===
+#pragma once
+
+#include "hardware/i2c.h"
+
+// Exact Feather RP2040 ThinkInk pins
+#define I2C_PORT         i2c1
+#define PIN_SDA          2
+#define PIN_SCL          3
+#define DS3231_ADDR      0x68
+
+#define PIN_BATT_ADC     26 // A0 = ADC0
+#define PIN_CHRG         11 // D11
+#define PIN_RTC_INT      12 // D12 (Active-Low from DS3231 INT/SQW)
+#define PIN_SNOOZE       13 // D13 (Active-High button; also onboard red LED)
+
+#define PIN_BUZZ_MEL     5  // D5  -> PWM2 B
+#define PIN_BUZZ_C1      6  // D6  -> PWM3 A
+#define PIN_BUZZ_C2      9  // D9  -> PWM4 B
+#define PIN_BUZZ_C3      10 // D10 -> PWM5 A
+
+#define PIN_BTN_BACK     27 // A1  = Back  Button
+#define PIN_BTN_UP       28 // A2  = Up    Button
+#define PIN_BTN_DOWN     29 // A3  = Down  Button
+#define PIN_BTN_ENTER    24 // D24 = Enter Button
+
+#define ENABLE_US_DST    1  // 1 = automatic US DST (2nd Sun Mar -> 1st Sun Nov)
+=== END FILE: board_pins.h ===
+
+=== FILE: buttons.c ===
+#include "buttons.h"
+#include "board_pins.h"
+#include <stdio.h>
+#include "pico/stdlib.h"
+#include "hardware/gpio.h"
+#include "hardware/watchdog.h"
+
+#define BTN_DEBOUNCE_MS 40
+
+static const uint BTN_PINS[4] = {
+    PIN_BTN_BACK,
+    PIN_BTN_UP,
+    PIN_BTN_DOWN,
+    PIN_BTN_ENTER
+};
+
+static const btn_event_t BTN_EVENTS[4] = {
+    BTN_BACK,
+    BTN_UP,
+    BTN_DOWN,
+    BTN_ENTER
+};
+
+static const char *BTN_NAMES[4] = {
+    "BACK",
+    "UP",
+    "DOWN",
+    "ENTER"
+};
+
+static uint32_t last_change_ms[4] = { 0, 0, 0, 0 };
+static bool     last_released[4]  = { true, true, true, true };
+
+void buttons_init(void) {
+    for (int i = 0; i < 4; i++) {
+        gpio_init(BTN_PINS[i]);
+        gpio_set_dir(BTN_PINS[i], GPIO_IN);
+        gpio_pull_up(BTN_PINS[i]);
+    }
+    printf("[BTN] Initialized: BACK=GP%d, UP=GP%d, DOWN=GP%d, ENTER=GP%d\r\n",
+           PIN_BTN_BACK, PIN_BTN_UP, PIN_BTN_DOWN, PIN_BTN_ENTER);
+}
+
+btn_event_t buttons_poll(void) {
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+
+    for (int i = 0; i < 4; i++) {
+        bool pressed = !gpio_get(BTN_PINS[i]); // Active low
+        if (pressed && last_released[i] && (now - last_change_ms[i] >= BTN_DEBOUNCE_MS)) {
+            last_change_ms[i] = now;
+            last_released[i]  = false;
+            printf("[BTN] %s (GP%d) PRESSED  @ %lu ms\r\n",
+                   BTN_NAMES[i], BTN_PINS[i], (unsigned long)now);
+            return BTN_EVENTS[i];
+        } else if (!pressed && !last_released[i] && (now - last_change_ms[i] >= BTN_DEBOUNCE_MS)) {
+            last_change_ms[i] = now;
+            last_released[i]  = true;
+            printf("[BTN] %s (GP%d) RELEASED @ %lu ms\r\n",
+                   BTN_NAMES[i], BTN_PINS[i], (unsigned long)now);
+        }
+    }
+    return BTN_NONE;
+}
+
+btn_event_t buttons_wait_event(uint32_t timeout_ms) {
+    uint32_t start = to_ms_since_boot(get_absolute_time());
+    while (true) {
+        watchdog_update();
+        btn_event_t ev = buttons_poll();
+        if (ev != BTN_NONE) {
+            return ev;
+        }
+        if (timeout_ms > 0 && (to_ms_since_boot(get_absolute_time()) - start >= timeout_ms)) {
+            return BTN_NONE;
+        }
+        sleep_ms(5);
+    }
+}
+=== END FILE: buttons.c ===
+
+=== FILE: buttons.h ===
+#pragma once
+
+#include <stdint.h>
+
+typedef enum {
+    BTN_NONE = 0,
+    BTN_BACK,
+    BTN_UP,
+    BTN_DOWN,
+    BTN_ENTER
+} btn_event_t;
+
+void buttons_init(void);
+btn_event_t buttons_poll(void);
+btn_event_t buttons_wait_event(uint32_t timeout_ms);
+=== END FILE: buttons.h ===
+
+=== FILE: config_store.c ===
+#include "config_store.h"
+#include "songs/song_registry.h"
+
+#include <string.h>
+#include <stddef.h>
+#include "hardware/flash.h"
+#include "hardware/sync.h"
+
+#define CONFIG_FLASH_OFFSET     (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE)
+#define CONFIG_FLASH_MAGIC      0x43464732u // "CFG2"
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t seq;
+    uint16_t crc16;
+    uint8_t  alarm_hour;
+    uint8_t  alarm_min;
+    uint8_t  alarm_enabled;
+    uint8_t  alarm_loops;
+    uint8_t  alarm_volume;
+    uint8_t  alarm_song;
+    uint16_t bday_year;
+    uint8_t  bday_month;
+    uint8_t  bday_day;
+    uint16_t bday_msg_len;
+    char     bday_msg[BDAY_MSG_MAX_LEN + 1];
+    uint8_t  reserved[137]; // Total = 256 bytes (FLASH_PAGE_SIZE)
+} config_flash_rec_t;
+
+_Static_assert(sizeof(config_flash_rec_t) == FLASH_PAGE_SIZE, "config_flash_rec_t must be 256 bytes");
+
+app_config_t g_config = {
+    .alarm_hour    = DEFAULT_ALARM_HOUR,
+    .alarm_min     = DEFAULT_ALARM_MIN,
+    .alarm_enabled = DEFAULT_ALARM_ENABLED,
+    .alarm_loops   = DEFAULT_ALARM_LOOPS,
+    .alarm_volume  = DEFAULT_ALARM_VOLUME,
+    .alarm_song    = DEFAULT_ALARM_SONG,
+    .bday_year     = DEFAULT_BIRTHDAY_YEAR,
+    .bday_month    = DEFAULT_BIRTHDAY_MONTH,
+    .bday_day      = DEFAULT_BIRTHDAY_DAY,
+    .bday_msg      = "Happy Birthday, Jamie! <3 Tom",
+};
+
+static uint32_t g_config_seq = 0;
+
+static uint16_t config_crc16(const uint8_t *data, size_t len) {
+    uint16_t crc = 0xFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+bool config_store_load(void) {
+    const config_flash_rec_t *rec = (const config_flash_rec_t *)(XIP_BASE + CONFIG_FLASH_OFFSET);
+    if (rec->magic != CONFIG_FLASH_MAGIC) {
+        return false;
+    }
+    const size_t crc_offset = offsetof(config_flash_rec_t, alarm_hour);
+    const size_t crc_len    = sizeof(config_flash_rec_t) - crc_offset;
+    uint16_t calc = config_crc16(((const uint8_t *)rec) + crc_offset, crc_len);
+    if (calc != rec->crc16) {
+        return false;
+    }
+    if (rec->alarm_hour > 23 || rec->alarm_min > 59 ||
+        rec->alarm_loops < ALARM_LOOPS_MIN || rec->alarm_loops > ALARM_LOOPS_MAX ||
+        rec->alarm_volume > ALARM_VOL_MAX ||
+        rec->alarm_song >= SONG_COUNT ||
+        rec->bday_year < 1900 || rec->bday_year > 2100 ||
+        rec->bday_month < 1 || rec->bday_month > 12 ||
+        rec->bday_day < 1 || rec->bday_day > 31 ||
+        rec->bday_msg_len > BDAY_MSG_MAX_LEN ||
+        rec->bday_msg[rec->bday_msg_len] != '\0') {
+        return false;
+    }
+
+    g_config_seq           = rec->seq;
+    g_config.alarm_hour    = rec->alarm_hour;
+    g_config.alarm_min     = rec->alarm_min;
+    g_config.alarm_enabled = rec->alarm_enabled != 0;
+    g_config.alarm_loops   = rec->alarm_loops;
+    g_config.alarm_volume  = rec->alarm_volume;
+    g_config.alarm_song    = rec->alarm_song;
+    g_config.bday_year     = rec->bday_year;
+    g_config.bday_month    = rec->bday_month;
+    g_config.bday_day      = rec->bday_day;
+    memcpy(g_config.bday_msg, rec->bday_msg, rec->bday_msg_len + 1);
+    return true;
+}
+
+bool config_store_save(void) {
+    size_t msg_len = strlen(g_config.bday_msg);
+    if (msg_len > BDAY_MSG_MAX_LEN) return false;
+
+    uint8_t page[FLASH_PAGE_SIZE];
+    memset(page, 0xFF, sizeof(page));
+
+    config_flash_rec_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.magic         = CONFIG_FLASH_MAGIC;
+    rec.seq           = g_config_seq + 1u;
+    rec.alarm_hour    = g_config.alarm_hour;
+    rec.alarm_min     = g_config.alarm_min;
+    rec.alarm_enabled = g_config.alarm_enabled ? 1u : 0u;
+    rec.alarm_loops   = g_config.alarm_loops;
+    rec.alarm_volume  = g_config.alarm_volume;
+    rec.alarm_song    = g_config.alarm_song;
+    rec.bday_year     = g_config.bday_year;
+    rec.bday_month    = g_config.bday_month;
+    rec.bday_day      = g_config.bday_day;
+    rec.bday_msg_len  = (uint16_t)msg_len;
+    memcpy(rec.bday_msg, g_config.bday_msg, msg_len + 1);
+
+    const size_t crc_offset = offsetof(config_flash_rec_t, alarm_hour);
+    const size_t crc_len    = sizeof(config_flash_rec_t) - crc_offset;
+    rec.crc16 = config_crc16(((const uint8_t *)&rec) + crc_offset, crc_len);
+
+    memcpy(page, &rec, sizeof(rec));
+
+    uint32_t ints = save_and_disable_interrupts();
+    flash_range_erase(CONFIG_FLASH_OFFSET, FLASH_SECTOR_SIZE);
+    flash_range_program(CONFIG_FLASH_OFFSET, page, FLASH_PAGE_SIZE);
+    restore_interrupts(ints);
+
+    g_config_seq = rec.seq;
+    return true;
+}
+=== END FILE: config_store.c ===
+
+=== FILE: config_store.h ===
+#pragma once
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#define DEFAULT_ALARM_HOUR      5
+#define DEFAULT_ALARM_MIN       0
+#define DEFAULT_ALARM_ENABLED   true
+#define DEFAULT_ALARM_LOOPS     5
+#define DEFAULT_ALARM_VOLUME    100
+#define DEFAULT_ALARM_SONG      0
+#define DEFAULT_BIRTHDAY_YEAR   1992
+#define DEFAULT_BIRTHDAY_MONTH  3
+#define DEFAULT_BIRTHDAY_DAY    2
+
+#define ALARM_LOOPS_MIN         1
+#define ALARM_LOOPS_MAX         10
+#define ALARM_VOL_MIN           0
+#define ALARM_VOL_MAX           100
+#define BDAY_MSG_MAX_LEN        96
+
+typedef struct {
+    uint8_t  alarm_hour;
+    uint8_t  alarm_min;
+    bool     alarm_enabled;
+    uint8_t  alarm_loops;
+    uint8_t  alarm_volume;
+    uint8_t  alarm_song;
+    uint16_t bday_year;
+    uint8_t  bday_month;
+    uint8_t  bday_day;
+    char     bday_msg[BDAY_MSG_MAX_LEN + 1];
+} app_config_t;
+
+extern app_config_t g_config;
+
+bool config_store_load(void);
+bool config_store_save(void);
+=== END FILE: config_store.h ===
+
+=== FILE: epd_gfx.c ===
+#include "epd_gfx.h"
+
+#include <stdio.h>
+#include <stdbool.h>
+#include <string.h>
+
+void epd_draw_battery_sprite(int x, int y, uint8_t tile_idx) {
+    if (tile_idx >= BATTERY_TILE_COUNT) tile_idx = 0;
+    for (int row = 0; row < BATTERY_TILE_H; row++) {
+        for (int col = 0; col < BATTERY_TILE_W; col++) {
+            uint8_t px = BATTERY_TILES[tile_idx][row][col];
+            epd_color_t c = (px == 2) ? EPD_COLOR_RED :
+                            (px == 1) ? EPD_COLOR_BLACK : EPD_COLOR_WHITE;
+            epd_draw_pixel(x + col, y + row, c);
+        }
+    }
+}
+
+static uint32_t utf8_next(const char **str) {
+    const uint8_t *s = (const uint8_t *)(*str);
+    if (!*s) return 0;
+
+    uint32_t cp;
+    if (*s < 0x80) {
+        cp = *s;
+        *str += 1;
+    } else if ((*s & 0xE0) == 0xC0 && s[1]) {
+        cp = ((s[0] & 0x1F) << 6) | (s[1] & 0x3F);
+        *str += 2;
+    } else if ((*s & 0xF0) == 0xE0 && s[1] && s[2]) {
+        cp = ((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        *str += 3;
+    } else {
+        cp = '?';
+        *str += 1;
+    }
+    return cp;
+}
+
+static const font_glyph_t *font_find_glyph(uint32_t cp) {
+    size_t lo = 0, hi = FONT_CREEP2_GLYPH_COUNT;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (FONT_CREEP2_GLYPHS[mid].codepoint < cp) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < FONT_CREEP2_GLYPH_COUNT && FONT_CREEP2_GLYPHS[lo].codepoint == cp) {
+        return &FONT_CREEP2_GLYPHS[lo];
+    }
+    return &FONT_CREEP2_GLYPHS[0]; // Fallback to space
+}
+
+static int epd_draw_glyph_scaled(int x, int y_top, uint32_t cp, uint8_t scale, epd_color_t fg) {
+    const font_glyph_t *g = font_find_glyph(cp);
+    int stride = (g->width + 7) / 8;
+    int baseline_y = y_top + FONT_CREEP2_ASCENT * scale;
+
+    for (int row = 0; row < g->height; row++) {
+        const uint8_t *row_ptr = &FONT_CREEP2_BITMAPS[g->bitmap_offset + row * stride];
+        for (int col = 0; col < g->width; col++) {
+            if (row_ptr[col >> 3] & (0x80 >> (col & 7))) {
+                int px = x + (g->x_offset + col) * scale;
+                int py = baseline_y - (g->ascent - row) * scale;
+                for (int sy = 0; sy < scale; sy++) {
+                    for (int sx = 0; sx < scale; sx++) {
+                        epd_draw_pixel(px + sx, py + sy, fg);
+                    }
+                }
+            }
+        }
+    }
+    return g->x_advance * scale;
+}
+
+int epd_measure_utf8_px(const char *s, uint8_t scale) {
+    int w = 0;
+    while (*s) {
+        uint32_t cp = utf8_next(&s);
+        w += font_find_glyph(cp)->x_advance * scale;
+    }
+    return w;
+}
+
+void epd_draw_utf8_text(int x, int y, const char *s, uint8_t scale, epd_color_t fg) {
+    int cx = x;
+    while (*s) {
+        uint32_t cp = utf8_next(&s);
+        if (cp == '\n') {
+            cx = x;
+            y += FONT_CREEP2_LINE_HEIGHT * scale;
+            continue;
+        }
+        cx += epd_draw_glyph_scaled(cx, y, cp, scale, fg);
+    }
+}
+
+// Measures one word starting at text[idx]; returns end index and pixel width.
+static size_t measure_word(const char *text, size_t idx, uint8_t scale, int *out_width) {
+    size_t word_end = idx;
+    int word_w = 0;
+    while (text[word_end] && text[word_end] != ' ' && text[word_end] != '\n') {
+        const char *tmp = &text[word_end];
+        uint32_t cp = utf8_next(&tmp);
+        word_w += font_find_glyph(cp)->x_advance * scale;
+        word_end = (size_t)(tmp - text);
+    }
+    *out_width = word_w;
+    return word_end;
+}
+
+static bool epd_quote_fits(const char *text, int max_w, int max_lines, uint8_t scale) {
+    int cx = 0, line = 0;
+    size_t idx = 0;
+    int sp_w = font_find_glyph(' ')->x_advance * scale;
+
+    while (text[idx]) {
+        int word_w = 0;
+        size_t word_end = measure_word(text, idx, scale, &word_w);
+
+        if (cx > 0 && cx + word_w > max_w) {
+            cx = 0;
+            line++;
+            if (line >= max_lines) return false;
+        }
+
+        cx += word_w;
+        idx = word_end;
+
+        if (text[idx] == ' ') {
+            if (cx + sp_w <= max_w) cx += sp_w;
+            idx++;
+        } else if (text[idx] == '\n') {
+            cx = 0;
+            line++;
+            idx++;
+            if (line >= max_lines && text[idx] != '\0') return false;
+        }
+    }
+    return true;
+}
+
+static const char *drop_first_word(const char *s) {
+    while (*s == ' ' || *s == '\n') s++;
+    while (*s && *s != ' ' && *s != '\n') s++;
+    while (*s == ' ' || *s == '\n') s++;
+    return s;
+}
+
+static size_t drop_last_word(const char *s, size_t len) {
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\n')) len--;
+    while (len > 0 && s[len - 1] != ' ' && s[len - 1] != '\n') len--;
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\n')) len--;
+    return len;
+}
+
+// Word-wraps and draws the quote with guaranteed visibility of `time_case` (in red)
+// and whole-word-only truncation on both sides.
+void epd_draw_quote_wrapped(int x, int y, int max_w, int max_lines, uint8_t scale,
+                            const char *first, const char *time_case, const char *last) {
+    if (!first) first = "";
+    if (!time_case) time_case = "";
+    if (!last) last = "";
+
+    const char *f_ptr = first;
+    size_t l_len = strlen(last);
+    bool trim_front = false;
+    bool trim_back  = false;
+
+    char full[1024];
+    size_t red_start = 0, red_end = 0;
+
+    while (true) {
+        char l_buf[512];
+        size_t copy_len = l_len < sizeof(l_buf) - 1 ? l_len : sizeof(l_buf) - 1;
+        memcpy(l_buf, last, copy_len);
+        l_buf[copy_len] = '\0';
+
+        int n = snprintf(full, sizeof(full), "\"%s%s%s%s%s\"",
+                         trim_front ? "..." : "",
+                         f_ptr,
+                         time_case,
+                         l_buf,
+                         trim_back ? "..." : "");
+        if (n < 0) return;
+
+        red_start = 1 + (trim_front ? 3 : 0) + strlen(f_ptr);
+        red_end   = red_start + strlen(time_case);
+
+        if (n < (int)sizeof(full) && epd_quote_fits(full, max_w, max_lines, scale)) {
+            break;
+        }
+
+        size_t f_len = strlen(f_ptr);
+        if (f_len == 0 && l_len == 0) {
+            break; // Never truncate `time_case` itself
+        }
+
+        if (f_len >= l_len && f_len > 0) {
+            f_ptr = drop_first_word(f_ptr);
+            trim_front = true;
+        } else if (l_len > 0) {
+            l_len = drop_last_word(last, l_len);
+            trim_back = true;
+        }
+    }
+
+    int cx = x, cy = y, line = 0;
+    size_t idx = 0;
+    int sp_w = font_find_glyph(' ')->x_advance * scale;
+
+    while (full[idx] && line < max_lines) {
+        int word_w = 0;
+        size_t word_end = measure_word(full, idx, scale, &word_w);
+
+        if (cx > x && cx + word_w > x + max_w) {
+            cx = x;
+            cy += FONT_CREEP2_LINE_HEIGHT * scale;
+            line++;
+            if (line >= max_lines) break;
+        }
+
+        while (idx < word_end) {
+            epd_color_t color = (idx >= red_start && idx < red_end)
+                                ? EPD_COLOR_RED : EPD_COLOR_BLACK;
+            const char *tmp = &full[idx];
+            uint32_t cp = utf8_next(&tmp);
+            cx += epd_draw_glyph_scaled(cx, cy, cp, scale, color);
+            idx = (size_t)(tmp - full);
+        }
+
+        if (full[idx] == ' ') {
+            if (cx + sp_w <= x + max_w) cx += sp_w;
+            idx++;
+        } else if (full[idx] == '\n') {
+            cx = x;
+            cy += FONT_CREEP2_LINE_HEIGHT * scale;
+            line++;
+            idx++;
+        }
+    }
+}
+
+void epd_draw_filled_rect(int x, int y, int w, int h, epd_color_t color) {
+    for (int row = y; row < y + h; row++) {
+        for (int col = x; col < x + w; col++) {
+            epd_draw_pixel(col, row, color);
+        }
+    }
+}
+
+// Draws a 50% checkerboard light-gray dither (looks crisp and stays stable on partial refreshes)
+void epd_draw_dither_rect(int x, int y, int w, int h, epd_color_t color) {
+    for (int row = y; row < y + h; row++) {
+        for (int col = x; col < x + w; col++) {
+            if (((row + col) & 1) == 0) {
+                epd_draw_pixel(col, row, color);
+            }
+        }
+    }
+}
+
+void epd_draw_rect_outline(int x, int y, int w, int h, int thickness, epd_color_t color) {
+    epd_draw_filled_rect(x, y, w, thickness, color);                 // top
+    epd_draw_filled_rect(x, y + h - thickness, w, thickness, color); // bottom
+    epd_draw_filled_rect(x, y, thickness, h, color);                 // left
+    epd_draw_filled_rect(x + w - thickness, y, thickness, h, color); // right
+}
+
+void epd_draw_centered_text(int cx, int y, const char *text, uint8_t scale, epd_color_t color) {
+    int text_w = epd_measure_utf8_px(text, scale);
+    epd_draw_utf8_text(cx - (text_w / 2), y, text, scale, color);
+}
+=== END FILE: epd_gfx.c ===
+
+=== FILE: epd_gfx.h ===
+#pragma once
+
+#include <stdint.h>
+#include "ssd1683.h"
+#include "generated_headers/battery_sprite.h"
+#include "generated_headers/font_creep2.h"
+
+void epd_draw_battery_sprite(int x, int y, uint8_t tile_idx);
+int  epd_measure_utf8_px(const char *s, uint8_t scale);
+void epd_draw_utf8_text(int x, int y, const char *s, uint8_t scale, epd_color_t fg);
+void epd_draw_quote_wrapped(int x, int y, int max_w, int max_lines, uint8_t scale,
+                            const char *first, const char *time_case, const char *last);
+
+void epd_draw_filled_rect(int x, int y, int w, int h, epd_color_t color);
+void epd_draw_dither_rect(int x, int y, int w, int h, epd_color_t color);
+void epd_draw_rect_outline(int x, int y, int w, int h, int thickness, epd_color_t color);
+void epd_draw_centered_text(int cx, int y, const char *text, uint8_t scale, epd_color_t color);
+=== END FILE: epd_gfx.h ===
+
+=== FILE: main.c ===
+#include <stdint.h>
+#include <stdbool.h>
+#include <math.h>
+#include "pico/stdlib.h"
+#include "hardware/i2c.h"
+#include "hardware/adc.h"
+#include "hardware/gpio.h"
+#include "hardware/sync.h"
+#include "hardware/clocks.h"
+#include "hardware/pll.h"
+#include "hardware/xosc.h"
+#include "hardware/watchdog.h"
+#include "hardware/structs/usb.h"
+#include "hardware/regs/usb.h"
+#include "hardware/structs/adc.h"
+#include "hardware/structs/watchdog.h"
+#include "hardware/regs/adc.h"
+
+#include "board_pins.h"
+#include "config_store.h"
+#include "rtc_ds3231.h"
+#include "alarm_audio.h"
+#include "quote_render.h"
+#include "serial_cli.h"
+#include "ssd1683.h"
+#include "buttons.h"
+#include "menu.h"
+
+#define WAKE_REASON_COLD    0x00000000u
+#define WAKE_REASON_RTC     0x52544321u // "RTC!"
+#define WAKE_REASON_SNOOZE  0x534E4F5Au // "SNOZ"
+#define WAKE_REASON_MENU    0x4D454E55u // "MENU"
+#define WAKE_REASON_USB     0x55534221u // "USB!"
+
+#define MENU_IDLE_MS        15000u
+
+static uint32_t s_last_wake_reason = WAKE_REASON_COLD;
+
+const char *app_wake_reason_str(void) {
+    switch (s_last_wake_reason) {
+        case WAKE_REASON_RTC:    return "RTC";
+        case WAKE_REASON_SNOOZE: return "SNOOZE";
+        case WAKE_REASON_MENU:   return "MENU";
+        case WAKE_REASON_USB:    return "USB";
+        default:                 return "COLD";
+    }
+}
+
+// Used to track the last time the alarm was played
+// Packs YYYY-MM-DD into a single uint32_t (e.g. 20261228)
+static inline uint32_t pack_date(const rtc_datetime_t *dt) {
+    return ((uint32_t)dt->year * 10000u) +
+           ((uint32_t)dt->mon  * 100u)   +
+           (uint32_t)dt->mday;
+}
+
+// Used to track the last quote displayed
+static const Quote *s_last_quote = NULL; 
+
+static void read_battery(float *out_pct, uint8_t *out_tile, bool *out_chrg) {
+    adc_select_input(0);
+    uint32_t sum = 0;
+    for (int i = 0; i < 100; i++) {
+        sum += adc_read();
+        sleep_us(500);
+    }
+    float avg_volts = 2.0f * (3.3f * (sum / 100.0f) / 4096.0f);
+    float pct = (5.0f / 3.0f) * (avg_volts / 2.0f) - 2.5f;
+
+    if (pct < 0.0f) pct = 0.0f;
+    if (pct > 1.0f) pct = 1.0f;
+    *out_pct = pct;
+
+    int tile = (int)ceilf(pct * 5.0f) - 1;
+    if (tile < 0) tile = 0;
+    if (tile > 4) tile = 4;
+
+    bool chrg = gpio_get(PIN_CHRG);
+    if (chrg) tile += 5;
+
+    *out_tile = (uint8_t)tile;
+    *out_chrg = chrg;
+    serial_printf("Battery: %.3fV pct=%.1f%% chrg=%d tile=%d\n", avg_volts, pct * 100.0f, chrg, tile);
+    serial_flush();
+}
+
+static void arm_or_clear_alarm(const rtc_datetime_t *local_dt) {
+    if (!g_config.alarm_enabled) {
+        rtc_arm_alarm_from_config(local_dt, NULL);
+        serial_printf("Alarm: OFF\n");
+        serial_flush();
+        return;
+    }
+    uint8_t rtc_h = 0;
+    rtc_arm_alarm_from_config(local_dt, &rtc_h);
+    serial_printf("Next alarm: %02u:%02u local -> DS3231 %02u:%02u ST\n",
+                  g_config.alarm_hour, g_config.alarm_min, rtc_h, g_config.alarm_min);
+    serial_flush();
+}
+
+static void enter_dormant_sleep_and_reboot(void) {
+    // Wait until snooze AND enter are released so we don't immediately re-wake
+    while (gpio_get(PIN_SNOOZE) || !gpio_get(PIN_BTN_ENTER)) {
+        watchdog_update();
+        sleep_ms(20);
+    }
+    sleep_ms(50);
+
+    if (!gpio_get(PIN_RTC_INT)) {
+        serial_printf("WARNING: RTC INT (GPIO%d) is still LOW after clearing alarm! Retrying in 5s...\n",
+                      PIN_RTC_INT);
+        serial_flush();
+        sleep_ms(5000);
+        return;
+    }
+
+    serial_printf("Entering DORMANT deep sleep (RTC GPIO%d low or snooze GPIO%d high)...\n",
+                  PIN_RTC_INT, PIN_SNOOZE);
+    serial_flush();
+    sleep_ms(50);
+
+    // Power down external peripherals to minimize quiescent draw
+    epd_power_down_pins();
+
+    i2c_deinit(I2C_PORT);
+    gpio_set_function(PIN_SDA, GPIO_FUNC_SIO);
+    gpio_set_dir(PIN_SDA, GPIO_IN);
+    gpio_disable_pulls(PIN_SDA);
+    gpio_set_function(PIN_SCL, GPIO_FUNC_SIO);
+    gpio_set_dir(PIN_SCL, GPIO_IN);
+    gpio_disable_pulls(PIN_SCL);
+
+    gpio_disable_pulls(PIN_CHRG);
+
+    const uint buzz_pins[4] = { PIN_BUZZ_MEL, PIN_BUZZ_C1, PIN_BUZZ_C2, PIN_BUZZ_C3 };
+    for (int i = 0; i < 4; i++) {
+        gpio_set_function(buzz_pins[i], GPIO_FUNC_SIO);
+        gpio_set_dir(buzz_pins[i], GPIO_OUT);
+        gpio_put(buzz_pins[i], 0);
+        gpio_disable_pulls(buzz_pins[i]);
+    }
+
+    adc_set_temp_sensor_enabled(false);
+    hw_clear_bits(&adc_hw->cs, ADC_CS_EN_BITS);
+
+    // Disconnect USB pull-up cleanly
+    hw_clear_bits(&usb_hw->sie_ctrl, USB_SIE_CTRL_PULLUP_EN_BITS);
+
+    // Clear stale IRQ latches and arm LEVEL-only dormant wake triggers
+    gpio_acknowledge_irq(PIN_RTC_INT,   GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE |
+                                        GPIO_IRQ_LEVEL_LOW | GPIO_IRQ_LEVEL_HIGH);
+    gpio_acknowledge_irq(PIN_SNOOZE,    GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE |
+                                        GPIO_IRQ_LEVEL_LOW | GPIO_IRQ_LEVEL_HIGH);
+    gpio_acknowledge_irq(PIN_BTN_ENTER, GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE |
+                                        GPIO_IRQ_LEVEL_LOW | GPIO_IRQ_LEVEL_HIGH);
+
+    gpio_set_dormant_irq_enabled(PIN_RTC_INT,   GPIO_IRQ_LEVEL_LOW,  true);
+    gpio_set_dormant_irq_enabled(PIN_SNOOZE,    GPIO_IRQ_LEVEL_HIGH, true);
+    gpio_set_dormant_irq_enabled(PIN_BTN_ENTER, GPIO_IRQ_LEVEL_LOW,  true);
+
+    // Switch clk_ref and clk_sys to 12 MHz XOSC before halting XOSC
+    clock_configure(clk_ref, CLOCKS_CLK_REF_CTRL_SRC_VALUE_XOSC_CLKSRC, 0, 12 * MHZ, 12 * MHZ);
+    clock_configure(clk_sys, CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLK_REF, 0, 12 * MHZ, 12 * MHZ);
+
+    // Stop peripheral clocks (leave ROSC alone so watchdog_reboot is safe)
+    clock_stop(clk_usb);
+    clock_stop(clk_adc);
+    clock_stop(clk_rtc);
+    clock_stop(clk_peri);
+
+    pll_deinit(pll_sys);
+    pll_deinit(pll_usb);
+
+    // Halt XOSC until PIN_RTC_INT goes LOW or PIN_SNOOZE goes HIGH
+    xosc_dormant();
+
+    // Woke up! Capture wake reason before disarming & rebooting
+    uint32_t reason = WAKE_REASON_COLD;
+    if (!gpio_get(PIN_BTN_ENTER)) {
+        reason = WAKE_REASON_MENU;
+    } else if (gpio_get(PIN_SNOOZE)) {
+        reason = WAKE_REASON_SNOOZE;
+    } else if (!gpio_get(PIN_RTC_INT)) {
+        reason = WAKE_REASON_RTC;
+    }
+
+    gpio_set_dormant_irq_enabled(PIN_RTC_INT,   GPIO_IRQ_LEVEL_LOW,  false);
+    gpio_set_dormant_irq_enabled(PIN_SNOOZE,    GPIO_IRQ_LEVEL_HIGH, false);
+    gpio_set_dormant_irq_enabled(PIN_BTN_ENTER, GPIO_IRQ_LEVEL_LOW,  false);
+    gpio_acknowledge_irq(PIN_RTC_INT,   GPIO_IRQ_LEVEL_LOW);
+    gpio_acknowledge_irq(PIN_SNOOZE,    GPIO_IRQ_LEVEL_HIGH);
+    gpio_acknowledge_irq(PIN_BTN_ENTER, GPIO_IRQ_LEVEL_LOW);
+
+    watchdog_hw->scratch[0] = reason;
+    watchdog_reboot(0, 0, 0);
+
+    while (true) {
+        tight_loop_contents();
+    }
+}
+
+
+void app_redraw_now(void) {
+#if DISPLAY_MODE_GDEY042T81
+    rtc_datetime_t std_dt = {0};
+    if (!rtc_read(&std_dt)) {
+        return;
+    }
+    rtc_datetime_t local_dt = {0};
+    rtc_apply_us_dst(&std_dt, &local_dt);
+
+    float batt_pct = 0.0f;
+    uint8_t batt_tile = 0;
+    bool chrg = false;
+    read_battery(&batt_pct, &batt_tile, &chrg);
+
+    const Quote *q = s_last_quote
+        ? s_last_quote
+        : pick_quote_for_minute((uint16_t)(local_dt.hour * 60 + local_dt.min));
+    s_last_quote = q;
+
+    epd_init();
+    render_quote(&local_dt, batt_pct, batt_tile, q);
+    epd_update();
+    epd_deep_sleep();
+#endif
+}
+
+int main(void) {
+    stdio_init_all();
+
+    if (serial_is_usb_host_active()) {
+        sleep_ms(3000); // add some delay to allow the usb serial connection to catch up
+        serial_printf("Feather RP2040 ThinkInk Quote Clock booted.\n");
+        serial_flush();
+    }    
+
+    gpio_init(PIN_CHRG);    gpio_set_dir(PIN_CHRG, GPIO_IN);
+    gpio_init(PIN_RTC_INT); gpio_set_dir(PIN_RTC_INT, GPIO_IN); gpio_pull_up(PIN_RTC_INT);
+    gpio_init(PIN_SNOOZE);  gpio_set_dir(PIN_SNOOZE, GPIO_IN);  gpio_pull_down(PIN_SNOOZE);
+
+    i2c_init(I2C_PORT, 400 * 1000);
+    gpio_set_function(PIN_SDA, GPIO_FUNC_I2C);
+    gpio_set_function(PIN_SCL, GPIO_FUNC_I2C);
+    gpio_pull_up(PIN_SDA);
+    gpio_pull_up(PIN_SCL);
+
+    adc_init();
+    adc_gpio_init(PIN_BATT_ADC);
+
+    if (config_store_load()) {
+        serial_printf("Loaded config: alarm %s %02u:%02u (%u loops, song %u, vol %u%%), bday %04u-%02u-%02u\n",
+              g_config.alarm_enabled ? "ON" : "OFF", g_config.alarm_hour, g_config.alarm_min,
+              g_config.alarm_loops, g_config.alarm_song, g_config.alarm_volume,
+              g_config.bday_year, g_config.bday_month, g_config.bday_day);
+    } else {
+        serial_printf("No valid flash config found; using defaults.\n");
+    }
+    serial_flush();
+
+    serial_cli_ctx_t cli_ctx = {
+        .read_battery = read_battery,
+    };
+
+    buttons_init();
+    
+    s_last_wake_reason = watchdog_hw->scratch[0];
+    bool start_in_menu = (s_last_wake_reason == WAKE_REASON_MENU);
+    watchdog_hw->scratch[0] = WAKE_REASON_COLD;
+
+    if (s_last_wake_reason == WAKE_REASON_COLD && serial_is_usb_host_active()) {
+        s_last_wake_reason = WAKE_REASON_USB;
+    }
+
+    if (serial_is_usb_host_active()) {
+        serial_printf("Wake source: %s\n", app_wake_reason_str());
+        serial_flush();
+    }
+
+    while (true) {
+        rtc_clear_alarm();
+
+        rtc_datetime_t std_dt = {0};
+        if (!rtc_read(&std_dt)) {
+            serial_printf("ERROR: Failed to read DS3231 over i2c1!\n");
+            serial_flush();
+            sleep_ms(2000);
+            continue;
+        }
+
+        rtc_datetime_t local_dt = {0};
+        bool dst_active = rtc_apply_us_dst(&std_dt, &local_dt);
+        serial_printf("Time: %04d-%02d-%02d %02d:%02d:%02d (%s, RTC=%02d:%02d:%02d ST, %.1f F)\n",
+                      local_dt.year, local_dt.mon, local_dt.mday,
+                      local_dt.hour, local_dt.min, local_dt.sec,
+                      dst_active ? "DST" : "ST",
+                      std_dt.hour, std_dt.min, std_dt.sec,
+                      local_dt.temp_f);
+        serial_flush();
+
+        float batt_pct = 0.0f;
+        uint8_t batt_tile = 0;
+        bool chrg = false;
+        read_battery(&batt_pct, &batt_tile, &chrg);
+
+        const Quote *current_quote = pick_quote_for_minute((uint16_t)(local_dt.hour * 60 + local_dt.min));
+        s_last_quote = current_quote;
+
+        uint32_t today = pack_date(&local_dt);
+        bool is_alarm_time = false;
+
+        if (start_in_menu) {
+            start_in_menu = false;
+            menu_open();
+        } else {
+            epd_init();
+            render_quote(&local_dt, batt_pct, batt_tile, current_quote);
+                        
+            is_alarm_time = g_config.alarm_enabled &&
+                            (local_dt.hour == g_config.alarm_hour) &&
+                            (local_dt.min  == g_config.alarm_min)  &&
+                            (watchdog_hw->scratch[1] != today);
+
+            epd_update();
+            epd_deep_sleep();
+        }        
+
+        if (is_alarm_time) {
+            watchdog_hw->scratch[1] = today; // Silence for the rest of today
+            alarm_audio_play(g_config.alarm_loops, g_config.alarm_song, g_config.alarm_volume);
+            while (alarm_audio_is_playing()) {
+                watchdog_update();
+                if (gpio_get(PIN_SNOOZE) || buttons_poll() != BTN_NONE) {
+                    alarm_audio_stop();
+                    break;
+                }
+                sleep_ms(5);
+            }
+        }
+
+        arm_or_clear_alarm(&local_dt);
+
+        // --- Unified Interactive Loop (USB + Menu + 15s inactivity timer) ---
+        serial_cli_session_begin(current_quote, &cli_ctx);
+        absolute_time_t idle_deadline = make_timeout_time_ms(MENU_IDLE_MS);
+        bool usb_lost = !serial_is_usb_host_active();
+        absolute_time_t usb_lost_deadline = usb_lost ? make_timeout_time_ms(0) : nil_time;
+        bool redraw_needed = false;
+
+        while (true) {
+            watchdog_update();
+
+            // 1. Poll USB serial
+            if (serial_cli_poll_step()) {
+                redraw_needed = true;
+                break;
+            }
+
+            // Track USB presence independently with 500ms disconnect debounce
+            if (serial_is_usb_host_active()) {
+                usb_lost = false;
+            } else if (!usb_lost) {
+                usb_lost = true;
+                usb_lost_deadline = make_timeout_time_ms(500);
+            }
+            bool usb_active = !usb_lost || !time_reached(usb_lost_deadline);
+
+            // 2. Poll buttons & menu
+            btn_event_t ev = buttons_poll();
+            if (ev != BTN_NONE) {
+                serial_flush();
+                idle_deadline = make_timeout_time_ms(MENU_IDLE_MS); // reset 15s timer on any press
+                if (!menu_is_open()) {
+                    if (ev == BTN_ENTER) {
+                        s_last_wake_reason = WAKE_REASON_MENU;
+                        menu_open();
+                    }
+                } else if (menu_handle_event(ev)) {
+                    redraw_needed = true; // Save / Cancel / Back closed the menu
+                    break;
+                }
+            }
+
+            // 3. Hardware wake triggers (RTC alarm or Snooze)
+            if (!gpio_get(PIN_RTC_INT) || gpio_get(PIN_SNOOZE)) {
+                s_last_wake_reason = !gpio_get(PIN_RTC_INT) ? WAKE_REASON_RTC : WAKE_REASON_SNOOZE;
+                if (menu_is_open()) menu_cancel();
+                redraw_needed = true;
+                break;
+            }
+
+            // 4. 15s inactivity timeout: cancel unsaved menu changes & redraw last quote before sleep
+            if (!usb_active && time_reached(idle_deadline)) {
+                if (menu_is_open()) {
+                    menu_cancel();
+                    epd_init();
+                    render_quote(&local_dt, batt_pct, batt_tile, current_quote);
+                    epd_update();
+                    epd_deep_sleep();
+                }
+                break; // Proceed to dormant sleep
+            }
+
+            sleep_us(200);
+        }
+
+        if (redraw_needed) {
+            continue;
+        }
+
+        enter_dormant_sleep_and_reboot();
+    }
+}
+=== END FILE: main.c ===
+
+=== FILE: menu.c ===
+#include "menu.h"
+#include "config_store.h"
+#include "rtc_ds3231.h"
+#include "ssd1683.h"
+#include "epd_gfx.h"
+#include "serial_cli.h"
+#include "songs/song_registry.h"
+
+#include <stdio.h>
+#include <string.h>
+#include "hardware/structs/watchdog.h"
+
+// Modal pop-up layout (400 x 300 px) — sized for 8 scale=2 rows + buttons + footer
+#define MODAL_X          16
+#define MODAL_Y          12
+#define MODAL_W          368
+#define MODAL_H          276
+#define MODAL_SHADOW     4
+#define MODAL_HDR_H      30
+#define MODAL_FTR_H      26
+#define MODAL_CENTER_X   (MODAL_X + MODAL_W / 2)
+
+#define MENU_PAD_LEFT    (MODAL_X + 12)
+#define MENU_PAD_RIGHT   (MODAL_X + 12)
+#define MENU_RIGHT_EDGE  (MODAL_X + MODAL_W - 12)
+#define MENU_TITLE_Y     (MODAL_Y + 6)
+#define MENU_LIST_Y      (MODAL_Y + MODAL_HDR_H + 8)
+#define MENU_ROW_STEP    22
+
+typedef enum {
+    MENU_ITEM_CLOCK_DATE = 0,
+    MENU_ITEM_CLOCK_TIME,
+    MENU_ITEM_ALARM_TIME,
+    MENU_ITEM_ALARM_EN,
+    MENU_ITEM_LOOPS,
+    MENU_ITEM_VOLUME,
+    MENU_ITEM_SONG,
+    MENU_ITEM_BIRTHDAY,
+    MENU_ITEM_SAVE_EXIT,
+    MENU_ITEM_CANCEL,
+    MENU_ITEM_COUNT
+} menu_item_t;
+
+static menu_state_t s_state     = MENU_STATE_CLOSED;
+static menu_item_t  s_selected  = MENU_ITEM_CLOCK_DATE;
+static uint8_t      s_sub_field = 0; // Date/Bday: 0=Y,1=M,2=D | Clock/Alarm: 0=H,1=M
+
+// Working copies
+static bool     s_clock_dirty;
+static int      s_clk_year, s_clk_mon, s_clk_mday, s_clk_hour, s_clk_min, s_clk_wday;
+
+static bool     s_alarm_enabled;
+static uint8_t  s_alarm_hour;
+static uint8_t  s_alarm_min;
+static uint8_t  s_alarm_loops;
+static uint8_t  s_alarm_volume;
+static uint8_t  s_alarm_song;
+static uint16_t s_bday_year;
+static uint8_t  s_bday_month;
+static uint8_t  s_bday_day;
+
+static void menu_load_working_copy(void) {
+    s_alarm_enabled = g_config.alarm_enabled;
+    s_alarm_hour    = g_config.alarm_hour;
+    s_alarm_min     = g_config.alarm_min;
+    s_alarm_loops   = g_config.alarm_loops;
+    s_alarm_volume  = g_config.alarm_volume;
+    s_alarm_song    = (g_config.alarm_song < SONG_COUNT) ? g_config.alarm_song : 0;
+    s_bday_year     = g_config.bday_year;
+    s_bday_month    = g_config.bday_month;
+    s_bday_day      = g_config.bday_day;
+    s_clock_dirty   = false;
+
+    rtc_datetime_t std_dt = {0};
+    if (rtc_read(&std_dt)) {
+        s_clk_year = std_dt.year;
+        s_clk_mon  = std_dt.mon;
+        s_clk_mday = std_dt.mday;
+        s_clk_hour = std_dt.hour;
+        s_clk_min  = std_dt.min;
+        s_clk_wday = std_dt.wday;
+    } else {
+        s_clk_year = 2026;
+        s_clk_mon  = 12;
+        s_clk_mday = 27;
+        s_clk_hour = 12;
+        s_clk_min  = 0;
+        s_clk_wday = rtc_day_of_week(s_clk_year, s_clk_mon, s_clk_mday) + 1;
+    }
+}
+
+static void menu_commit_and_arm(void) {
+    if (s_clock_dirty) {
+        s_clk_wday = rtc_day_of_week(s_clk_year, s_clk_mon, s_clk_mday) + 1;
+        if (!rtc_write(s_clk_year, s_clk_mon, s_clk_mday,
+                               s_clk_hour, s_clk_min, 0, s_clk_wday)) {
+            serial_printf("[MENU] ERR: Failed to write DS3231 date/time\n");
+        } else {
+            serial_printf("[MENU] Clock updated to %04d-%02d-%02d %02d:%02d\n",
+                          s_clk_year, s_clk_mon, s_clk_mday, s_clk_hour, s_clk_min);
+        }
+    }
+
+    g_config.alarm_enabled = s_alarm_enabled;
+    g_config.alarm_hour    = s_alarm_hour;
+    g_config.alarm_min     = s_alarm_min;
+    g_config.alarm_loops   = s_alarm_loops;
+    g_config.alarm_volume  = s_alarm_volume;
+    g_config.alarm_song    = s_alarm_song;
+    g_config.bday_year     = s_bday_year;
+    g_config.bday_month    = s_bday_month;
+    g_config.bday_day      = s_bday_day;
+
+    if (!config_store_save()) {
+        serial_printf("[MENU] ERR: Failed to save config to flash\n");
+    } else {
+        serial_printf("[MENU] Saved config to flash\n");
+    }
+    serial_flush();
+
+    if (g_config.alarm_enabled) {
+        watchdog_hw->scratch[1] = 0u; // Allow alarm to fire again today after saving changes
+    }
+    if (!rtc_arm_alarm_from_config(NULL, NULL)) {
+        serial_printf("[MENU] ERR: Failed to read DS3231 to arm alarm\n");
+    }
+}
+
+static uint8_t step_alarm_min_15(uint8_t cur, int delta) {
+    if (delta > 0) {
+        int next = ((int)cur / 15 + 1) * 15;
+        return (uint8_t)(next >= 60 ? 0 : next);
+    } else {
+        if (cur % 15 == 0) {
+            return (uint8_t)(cur == 0 ? 45 : cur - 15);
+        }
+        return (uint8_t)((cur / 15) * 15);
+    }
+}
+
+static void menu_adjust_value(int delta) {
+    switch (s_selected) {
+        case MENU_ITEM_CLOCK_DATE:
+            s_clock_dirty = true;
+            if (s_sub_field == 0) {
+                int y = s_clk_year + delta;
+                if (y < 2000) y = 2099;
+                if (y > 2099) y = 2000;
+                s_clk_year = y;
+            } else if (s_sub_field == 1) {
+                int m = s_clk_mon + delta;
+                if (m < 1) m = 12;
+                if (m > 12) m = 1;
+                s_clk_mon = m;
+            } else {
+                int max_d = rtc_days_in_month(s_clk_year, s_clk_mon);
+                int d = s_clk_mday + delta;
+                if (d < 1) d = max_d;
+                if (d > max_d) d = 1;
+                s_clk_mday = d;
+            }
+            {
+                int max_d = rtc_days_in_month(s_clk_year, s_clk_mon);
+                if (s_clk_mday > max_d) s_clk_mday = max_d;
+            }
+            break;
+
+        case MENU_ITEM_CLOCK_TIME:
+            s_clock_dirty = true;
+            if (s_sub_field == 0) {
+                s_clk_hour = (s_clk_hour + delta + 24) % 24;
+            } else {
+                s_clk_min = (s_clk_min + delta + 60) % 60;
+            }
+            break;
+
+        case MENU_ITEM_ALARM_TIME:
+            if (s_sub_field == 0) {
+                s_alarm_hour = (uint8_t)((s_alarm_hour + delta + 24) % 24);
+            } else {
+                s_alarm_min = step_alarm_min_15(s_alarm_min, delta);
+            }
+            break;
+
+        case MENU_ITEM_ALARM_EN:
+            s_alarm_enabled = !s_alarm_enabled;
+            break;
+
+        case MENU_ITEM_LOOPS: {
+            int v = (int)s_alarm_loops + delta;
+            if (v < ALARM_LOOPS_MIN) v = ALARM_LOOPS_MAX;
+            if (v > ALARM_LOOPS_MAX) v = ALARM_LOOPS_MIN;
+            s_alarm_loops = (uint8_t)v;
+            break;
+        }
+
+        case MENU_ITEM_VOLUME: {
+            int v = (int)s_alarm_volume + (delta * 10);
+            if (v < ALARM_VOL_MIN) v = ALARM_VOL_MIN;
+            if (v > ALARM_VOL_MAX) v = ALARM_VOL_MAX;
+            s_alarm_volume = (uint8_t)v;
+            break;
+        }
+
+        case MENU_ITEM_SONG: {
+            int s = ((int)s_alarm_song + delta + (int)SONG_COUNT) % (int)SONG_COUNT;
+            s_alarm_song = (uint8_t)s;
+            break;
+        }
+
+        case MENU_ITEM_BIRTHDAY:
+            if (s_sub_field == 0) {
+                int y = (int)s_bday_year + delta;
+                if (y < 1900) y = 2100;
+                if (y > 2100) y = 1900;
+                s_bday_year = (uint16_t)y;
+            } else if (s_sub_field == 1) {
+                int m = (int)s_bday_month + delta;
+                if (m < 1) m = 12;
+                if (m > 12) m = 1;
+                s_bday_month = (uint8_t)m;
+            } else {
+                int max_d = rtc_days_in_month(s_bday_year, s_bday_month);
+                int d = (int)s_bday_day + delta;
+                if (d < 1) d = max_d;
+                if (d > max_d) d = 1;
+                s_bday_day = (uint8_t)d;
+            }
+            {
+                int max_d = rtc_days_in_month(s_bday_year, s_bday_month);
+                if (s_bday_day > max_d) s_bday_day = (uint8_t)max_d;
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+static void menu_format_row(menu_item_t item, char *label, size_t label_len,
+                            char *value, size_t value_len) {
+    value[0] = '\0';
+    switch (item) {
+        case MENU_ITEM_CLOCK_DATE:
+            snprintf(label, label_len, "Date");
+            if (s_state == MENU_STATE_EDIT && s_selected == item) {
+                if (s_sub_field == 0) {
+                    snprintf(value, value_len, "[%04d]-%02d-%02d", s_clk_year, s_clk_mon, s_clk_mday);
+                } else if (s_sub_field == 1) {
+                    snprintf(value, value_len, "%04d-[%02d]-%02d", s_clk_year, s_clk_mon, s_clk_mday);
+                } else {
+                    snprintf(value, value_len, "%04d-%02d-[%02d]", s_clk_year, s_clk_mon, s_clk_mday);
+                }
+            } else {
+                snprintf(value, value_len, "%04d-%02d-%02d", s_clk_year, s_clk_mon, s_clk_mday);
+            }
+            break;
+
+        case MENU_ITEM_CLOCK_TIME:
+            snprintf(label, label_len, "Clock");
+            if (s_state == MENU_STATE_EDIT && s_selected == item) {
+                snprintf(value, value_len, s_sub_field == 0 ? "[%02d]:%02d" : "%02d:[%02d]",
+                         s_clk_hour, s_clk_min);
+            } else {
+                snprintf(value, value_len, "%02d:%02d", s_clk_hour, s_clk_min);
+            }
+            break;
+
+        case MENU_ITEM_ALARM_TIME:
+            snprintf(label, label_len, "Alarm Time");
+            if (s_state == MENU_STATE_EDIT && s_selected == item) {
+                snprintf(value, value_len, s_sub_field == 0 ? "[%02u]:%02u" : "%02u:[%02u]",
+                         s_alarm_hour, s_alarm_min);
+            } else {
+                snprintf(value, value_len, "%02u:%02u", s_alarm_hour, s_alarm_min);
+            }
+            break;
+
+        case MENU_ITEM_ALARM_EN:
+            snprintf(label, label_len, "Alarm");
+            snprintf(value, value_len, "%s", s_alarm_enabled ? "ON" : "OFF");
+            break;
+
+        case MENU_ITEM_LOOPS:
+            snprintf(label, label_len, "Loops");
+            snprintf(value, value_len, "%u", s_alarm_loops);
+            break;
+
+        case MENU_ITEM_VOLUME:
+            snprintf(label, label_len, "Volume");
+            snprintf(value, value_len, "%u%%", s_alarm_volume);
+            break;
+
+        case MENU_ITEM_SONG:
+            snprintf(label, label_len, "Song");
+            snprintf(value, value_len, "%s", SONG_LIST[s_alarm_song].name);
+            break;
+
+        case MENU_ITEM_BIRTHDAY:
+            snprintf(label, label_len, "Bday");
+            if (s_state == MENU_STATE_EDIT && s_selected == item) {
+                if (s_sub_field == 0) {
+                    snprintf(value, value_len, "[%04u]-%02u-%02u", s_bday_year, s_bday_month, s_bday_day);
+                } else if (s_sub_field == 1) {
+                    snprintf(value, value_len, "%04u-[%02u]-%02u", s_bday_year, s_bday_month, s_bday_day);
+                } else {
+                    snprintf(value, value_len, "%04u-%02u-[%02u]", s_bday_year, s_bday_month, s_bday_day);
+                }
+            } else {
+                snprintf(value, value_len, "%04u-%02u-%02u", s_bday_year, s_bday_month, s_bday_day);
+            }
+            break;
+
+        default:
+            label[0] = '\0';
+            break;
+    }
+}
+
+static void draw_action_button(int x, int y, const char *label, bool selected) {
+    int pad_x   = 6;
+    int open_w  = epd_measure_utf8_px("[", 2);
+    int label_w = epd_measure_utf8_px(label, 2);
+    int close_w = epd_measure_utf8_px("]", 2);
+    int total_w = open_w + label_w + close_w;
+
+    if (selected) {
+        // 6px dithered ribbon centered behind the button (matches your header aesthetic)
+        epd_draw_dither_rect(x + pad_x + 4, y + 9, total_w - 8, 6, EPD_COLOR_BLACK);
+    }
+
+    int cur_x = x + pad_x;
+    epd_draw_utf8_text(cur_x, y - 1, "[", 2, EPD_COLOR_BLACK);
+    cur_x += open_w;
+
+    epd_draw_utf8_text(cur_x, y, label, 2, EPD_COLOR_BLACK);
+    cur_x += label_w;
+
+    epd_draw_utf8_text(cur_x, y - 1, "]", 2, EPD_COLOR_BLACK);
+}
+
+static void menu_render(bool full_refresh) {
+    epd_init();
+    epd_clear_buffers(EPD_COLOR_WHITE);
+
+    // 1. Pop-up light-gray dithered drop shadow (right + bottom)
+    epd_draw_dither_rect(MODAL_X + MODAL_SHADOW, MODAL_Y + MODAL_SHADOW,
+                     MODAL_W, MODAL_H, EPD_COLOR_BLACK);
+
+    // 2. White modal background
+    epd_draw_filled_rect(MODAL_X, MODAL_Y, MODAL_W, MODAL_H, EPD_COLOR_WHITE);
+
+    // 3. Dithered header bar with 2px black border around it
+    epd_draw_dither_rect(MODAL_X + 2, MODAL_Y + 2,
+                     MODAL_W - 4, MODAL_HDR_H - 2, EPD_COLOR_BLACK);
+    epd_draw_rect_outline(MODAL_X, MODAL_Y, MODAL_W, MODAL_HDR_H + 2, 2, EPD_COLOR_BLACK);
+
+    const char *title = (s_state == MENU_STATE_EDIT) ? "SETTINGS (EDIT)" : "SETTINGS";
+    int title_w = epd_measure_utf8_px(title, 2);
+    int title_x = MODAL_CENTER_X - (title_w / 2);
+
+    // Clean white backing pad so "SETTINGS" stays razor-sharp over the dither
+    epd_draw_filled_rect(title_x - 10, MENU_TITLE_Y + 8, title_w + 17, 6, EPD_COLOR_WHITE);
+    epd_draw_centered_text(MODAL_CENTER_X, MENU_TITLE_Y, title, 2, EPD_COLOR_BLACK);
+
+    // Outer 2px border around the whole modal
+    epd_draw_rect_outline(MODAL_X, MODAL_Y, MODAL_W, MODAL_H, 2, EPD_COLOR_BLACK);
+
+    // 4. Standard settings rows (items 0 .. MENU_ITEM_BIRTHDAY)
+    char label[32], value[32];
+    for (int i = 0; i <= MENU_ITEM_BIRTHDAY; i++) {
+        int y = MENU_LIST_Y + i * MENU_ROW_STEP;
+        menu_format_row((menu_item_t)i, label, sizeof(label), value, sizeof(value));
+
+        bool is_sel = (i == s_selected);
+        const char *cursor = is_sel ? (s_state == MENU_STATE_EDIT ? "*" : ">") : " ";
+        epd_color_t row_color = (is_sel && s_state == MENU_STATE_EDIT)
+                                ? EPD_ACCENT_COLOR : EPD_COLOR_BLACK;
+
+        char left_buf[40];
+        snprintf(left_buf, sizeof(left_buf), "%s %s", cursor, label);
+        epd_draw_utf8_text(MENU_PAD_LEFT, y, left_buf, 2, row_color);
+
+        if (value[0] != '\0') {
+            int val_w = epd_measure_utf8_px(value, 2);
+            epd_draw_utf8_text(MENU_RIGHT_EDGE - val_w, y, value, 2, row_color);
+        }
+    }
+
+    // 5. Footer divider y-position
+    int ftr_y = MODAL_Y + MODAL_H - MODAL_FTR_H;
+
+    // 6. Action row: [ Save ]   [ Cancel ] — centered vertically & horizontally
+    const char *save_lbl   = " Save ";
+    const char *cancel_lbl = " Cancel ";
+    int btn_h     = 24;
+    int btn_gap   = 24;
+    int brackets_w = epd_measure_utf8_px("[", 2) + epd_measure_utf8_px("]", 2);
+    int save_w    = brackets_w + epd_measure_utf8_px(save_lbl, 2) + 12;
+    int cancel_w  = brackets_w + epd_measure_utf8_px(cancel_lbl, 2) + 12;
+    int total_w   = save_w + btn_gap + cancel_w;
+    int start_x   = MODAL_CENTER_X - (total_w / 2);
+
+    int bday_bottom = MENU_LIST_Y + (MENU_ITEM_BIRTHDAY + 1) * MENU_ROW_STEP;
+    int btn_y       = bday_bottom + ((ftr_y - bday_bottom - btn_h) / 2);
+
+    draw_action_button(start_x, btn_y, save_lbl,
+                       s_selected == MENU_ITEM_SAVE_EXIT);
+    draw_action_button(start_x + save_w + btn_gap, btn_y, cancel_lbl,
+                       s_selected == MENU_ITEM_CANCEL);
+
+    // 7. Footer divider + centered, evenly spaced hints (Back -> Up -> Down -> Enter)
+    epd_draw_filled_rect(MODAL_X + 8, ftr_y, MODAL_W - 16, 1, EPD_COLOR_BLACK);
+
+    const char *hint = (s_state == MENU_STATE_EDIT)
+        ? "Back: Done | Up/Dn: Adjust | Enter: Next"
+        : "Back: Exit | Up/Dn: Move | Enter: Select/Edit";
+    epd_draw_centered_text(MODAL_CENTER_X, ftr_y + 8, hint, 1, EPD_COLOR_BLACK);
+
+    if (full_refresh) {
+        epd_update();
+    } else {
+        epd_update_partial();
+    }
+    epd_deep_sleep();
+}
+
+bool menu_is_open(void) {
+    return s_state != MENU_STATE_CLOSED;
+}
+
+void menu_open(void) {
+    menu_load_working_copy();
+    s_selected  = MENU_ITEM_CLOCK_DATE;
+    s_sub_field = 0;
+    s_state     = MENU_STATE_LIST;
+    menu_render(true);
+}
+
+void menu_cancel(void) {
+    s_sub_field   = 0;
+    s_clock_dirty = false;
+    s_state       = MENU_STATE_CLOSED;
+}
+
+bool menu_handle_event(btn_event_t ev) {
+    if (s_state == MENU_STATE_CLOSED || ev == BTN_NONE) {
+        return false;
+    }
+
+    if (s_state == MENU_STATE_LIST) {
+        switch (ev) {
+            case BTN_UP:
+                s_selected = (menu_item_t)((s_selected + MENU_ITEM_COUNT - 1) % MENU_ITEM_COUNT);
+                menu_render(false);
+                break;
+            case BTN_DOWN:
+                s_selected = (menu_item_t)((s_selected + 1) % MENU_ITEM_COUNT);
+                menu_render(false);
+                break;
+            case BTN_ENTER:
+                if (s_selected == MENU_ITEM_SAVE_EXIT) {
+                    menu_commit_and_arm();
+                    s_state = MENU_STATE_CLOSED;
+                    return true;
+                }
+                if (s_selected == MENU_ITEM_CANCEL) {
+                    s_state = MENU_STATE_CLOSED;
+                    return true;
+                }
+                s_sub_field = 0;
+                s_state = MENU_STATE_EDIT;
+                menu_render(false);
+                break;
+            case BTN_BACK:
+                s_state = MENU_STATE_CLOSED;
+                return true;
+            default:
+                break;
+        }
+    } else if (s_state == MENU_STATE_EDIT) {
+        uint8_t max_sub = 0;
+        if (s_selected == MENU_ITEM_CLOCK_DATE || s_selected == MENU_ITEM_BIRTHDAY) {
+            max_sub = 2; // Year, Month, Day
+        } else if (s_selected == MENU_ITEM_CLOCK_TIME || s_selected == MENU_ITEM_ALARM_TIME) {
+            max_sub = 1; // Hour, Min
+        }
+
+        switch (ev) {
+            case BTN_UP:
+                menu_adjust_value(+1);
+                menu_render(false);
+                break;
+            case BTN_DOWN:
+                menu_adjust_value(-1);
+                menu_render(false);
+                break;
+            case BTN_ENTER:
+                if (s_sub_field < max_sub) {
+                    s_sub_field++;
+                } else {
+                    s_sub_field = 0;
+                    s_state = MENU_STATE_LIST;
+                }
+                menu_render(false);
+                break;
+            case BTN_BACK:
+                s_sub_field = 0;
+                s_state = MENU_STATE_LIST;
+                menu_render(false);
+                break;
+            default:
+                break;
+        }
+    }
+
+    return false;
+}
+=== END FILE: menu.c ===
+
+=== FILE: menu.h ===
+#pragma once
+
+#include <stdbool.h>
+#include "buttons.h"
+
+typedef enum {
+    MENU_STATE_CLOSED = 0,
+    MENU_STATE_LIST,
+    MENU_STATE_EDIT
+} menu_state_t;
+
+bool menu_is_open(void);
+void menu_open(void);
+
+// Discards unsaved changes and closes the menu
+void menu_cancel(void); 
+
+// Feed a button event to the menu.
+// Returns true when the menu closes and the caller should redraw the quote screen.
+bool menu_handle_event(btn_event_t ev);
+=== END FILE: menu.h ===
+
+=== FILE: quote_render.c ===
+#include "quote_render.h"
+#include "board_pins.h"
+#include "config_store.h"
+#include "ssd1683.h"
+#include "epd_gfx.h"
+
+#include <stdio.h>
+#include <math.h>
+#include "pico/rand.h"
+
+// --- Screen layout (400 x 300 px) ---
+#define LAYOUT_PAD_TOP          40
+#define LAYOUT_PAD_LEFT         30
+#define LAYOUT_PAD_RIGHT        30
+
+#define LAYOUT_CONTENT_WIDTH    (EPD_WIDTH - LAYOUT_PAD_LEFT - LAYOUT_PAD_RIGHT)
+#define LAYOUT_RIGHT_EDGE       (EPD_WIDTH - LAYOUT_PAD_RIGHT)
+
+#define LAYOUT_HEADER_Y         LAYOUT_PAD_TOP
+#define LAYOUT_BIRTHDAY_Y       (LAYOUT_HEADER_Y + FONT_CREEP2_LINE_HEIGHT)
+#define LAYOUT_HEADER_BATT_GAP  5
+#define LAYOUT_HEADER_GROUP_GAP 10
+#define LAYOUT_BATT_Y_OFFSET    (((FONT_CREEP2_LINE_HEIGHT - BATTERY_TILE_H) / 2) + 1)
+
+#define LAYOUT_QUOTE_Y          (LAYOUT_HEADER_Y + 40)
+#define LAYOUT_QUOTE_SCALE      2
+#define LAYOUT_QUOTE_MAX_LINES  7
+#define LAYOUT_TITLE_Y          (LAYOUT_HEADER_Y + 215)
+#define LAYOUT_AUTHOR_GAP       4
+#define LAYOUT_AUTHOR_Y         (LAYOUT_TITLE_Y + FONT_CREEP2_LINE_HEIGHT + LAYOUT_AUTHOR_GAP)
+
+const Quote *pick_quote_for_minute(uint16_t target_min) {
+    size_t lo = 0, hi = QUOTE_COUNT;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (QUOTES[mid].minute_of_day < target_min) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < QUOTE_COUNT && QUOTES[lo].minute_of_day == target_min) {
+        size_t end = lo;
+        while (end < QUOTE_COUNT && QUOTES[end].minute_of_day == target_min) end++;
+        return &QUOTES[lo + (get_rand_32() % (end - lo))];
+    }
+    return &QUOTES[0];
+}
+
+static int draw_right_aligned_pair(int right_x, int y,
+                                   const char *value, const char *unit,
+                                   epd_color_t value_color, epd_color_t unit_color) {
+    int val_w  = epd_measure_utf8_px(value, 1);
+    int unit_w = epd_measure_utf8_px(unit, 1);
+    int start_x = right_x - (val_w + unit_w);
+
+    epd_draw_utf8_text(start_x, y, value, 1, value_color);
+    epd_draw_utf8_text(start_x + val_w, y, unit, 1, unit_color);
+    return start_x;
+}
+
+static const char *s_bday_preview_msg = NULL;
+
+void quote_render_set_bday_preview(const char *msg) {
+    s_bday_preview_msg = msg; // pass NULL to disable preview
+}
+
+static void render_header(const rtc_datetime_t *dt, float batt_pct, uint8_t batt_tile) {
+    char date_str[80];
+    snprintf(date_str, sizeof(date_str), "Today is %s, %s %d%s, %d",
+             RTC_DAYS[dt->wday], RTC_MONTHS[dt->mon], dt->mday, RTC_ORD_SUFFIX[dt->mday], dt->year);
+    epd_draw_utf8_text(LAYOUT_PAD_LEFT, LAYOUT_HEADER_Y, date_str, 1, EPD_COLOR_BLACK);
+
+    if (s_bday_preview_msg && s_bday_preview_msg[0] != '\0') {
+        epd_draw_utf8_text(LAYOUT_PAD_LEFT, LAYOUT_BIRTHDAY_Y,
+                           s_bday_preview_msg, 1, EPD_ACCENT_COLOR);
+    } else if (dt->mon == g_config.bday_month && dt->mday == g_config.bday_day) {
+        epd_draw_utf8_text(LAYOUT_PAD_LEFT, LAYOUT_BIRTHDAY_Y,
+                           g_config.bday_msg, 1, EPD_ACCENT_COLOR);
+    }
+
+    int cursor_x = LAYOUT_RIGHT_EDGE;
+
+    long pct_int = lroundf(batt_pct * 100.0f);
+    char batt_num[16];
+    snprintf(batt_num, sizeof(batt_num), "%ld", pct_int);
+    epd_color_t batt_color = (pct_int <= 20) ? EPD_ACCENT_COLOR : EPD_COLOR_BLACK;
+    cursor_x = draw_right_aligned_pair(cursor_x, LAYOUT_HEADER_Y,
+                                       batt_num, "%",
+                                       batt_color, EPD_COLOR_BLACK);
+
+    cursor_x -= (LAYOUT_HEADER_BATT_GAP + BATTERY_TILE_W);
+    epd_draw_battery_sprite(cursor_x, LAYOUT_HEADER_Y + LAYOUT_BATT_Y_OFFSET, batt_tile);
+
+    char temp_num[16];
+    snprintf(temp_num, sizeof(temp_num), "%ld", lroundf(dt->temp_f));
+    cursor_x -= LAYOUT_HEADER_GROUP_GAP;
+    draw_right_aligned_pair(cursor_x, LAYOUT_HEADER_Y,
+                            temp_num, "\xC2\xB0" "F",
+                            EPD_ACCENT_COLOR, EPD_COLOR_BLACK);
+}
+
+static void render_footer(const Quote *q) {
+    epd_draw_utf8_text(LAYOUT_PAD_LEFT, LAYOUT_TITLE_Y,  q->title,  1, EPD_COLOR_BLACK);
+    epd_draw_utf8_text(LAYOUT_PAD_LEFT, LAYOUT_AUTHOR_Y, q->author, 1, EPD_COLOR_BLACK);
+
+    unsigned int hour_12 = g_config.alarm_hour % 12;
+    if (hour_12 == 0) {
+        hour_12 = 12;
+    }
+    const char *ampm = (g_config.alarm_hour >= 12) ? "PM" : "AM";
+
+    char alarm_str[28];
+    epd_color_t alarm_color;
+    if (g_config.alarm_enabled) {
+        snprintf(alarm_str, sizeof(alarm_str), "Alarm ON · %u:%02u %s", hour_12, g_config.alarm_min, ampm);
+        alarm_color = EPD_ACCENT_COLOR;
+    } else {
+        snprintf(alarm_str, sizeof(alarm_str), "Alarm OFF · %u:%02u %s", hour_12, g_config.alarm_min, ampm);
+        alarm_color = EPD_COLOR_BLACK;
+    }
+
+    int alarm_w = epd_measure_utf8_px(alarm_str, 1);
+    epd_draw_utf8_text(LAYOUT_RIGHT_EDGE - alarm_w, LAYOUT_AUTHOR_Y,
+                       alarm_str, 1, alarm_color);
+}
+
+void render_quote(const rtc_datetime_t *dt, float batt_pct, uint8_t batt_tile, const Quote *q) {
+    epd_clear_buffers(EPD_COLOR_WHITE);
+    render_header(dt, batt_pct, batt_tile);
+    epd_draw_quote_wrapped(LAYOUT_PAD_LEFT, LAYOUT_QUOTE_Y,
+                           LAYOUT_CONTENT_WIDTH,
+                           LAYOUT_QUOTE_MAX_LINES, LAYOUT_QUOTE_SCALE,
+                           q->first, q->time_case, q->last);
+    render_footer(q);
+}
+=== END FILE: quote_render.c ===
+
+=== FILE: quote_render.h ===
+#pragma once
+
+#include <stdint.h>
+#include "rtc_ds3231.h"
+#include "generated_headers/quotes.h"
+
+const Quote *pick_quote_for_minute(uint16_t target_min);
+void render_quote(const rtc_datetime_t *dt, float batt_pct, uint8_t batt_tile, const Quote *q);
+
+void quote_render_set_bday_preview(const char *msg);
+=== END FILE: quote_render.h ===
+
+=== FILE: rtc_ds3231.c ===
+#include "rtc_ds3231.h"
+#include "board_pins.h"
+#include "config_store.h"
+
+#include "hardware/i2c.h"
+
+const char *const RTC_DAYS[7] = {
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
+};
+
+const char *const RTC_MONTHS[13] = {
+    "", "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+};
+
+const char *const RTC_ORD_SUFFIX[32] = {
+    "th", "st", "nd", "rd", "th", "th", "th", "th", "th", "th", "th",
+    "th", "th", "th", "th", "th", "th", "th", "th", "th", "th",
+    "st", "nd", "rd", "th", "th", "th", "th", "th", "th", "th", "st"
+};
+
+static uint8_t bcd2dec(uint8_t val) { return (uint8_t)(((val >> 4) * 10) + (val & 0x0F)); }
+static uint8_t dec2bcd(uint8_t val) { return (uint8_t)(((val / 10) << 4) | (val % 10)); }
+
+bool rtc_read(rtc_datetime_t *dt) {
+    uint8_t reg = 0x00;
+    uint8_t buf[7];
+    if (i2c_write_blocking(I2C_PORT, DS3231_ADDR, &reg, 1, true) != 1) return false;
+    if (i2c_read_blocking(I2C_PORT, DS3231_ADDR, buf, 7, false) != 7) return false;
+
+    dt->sec  = bcd2dec(buf[0] & 0x7F);
+    dt->min  = bcd2dec(buf[1] & 0x7F);
+    dt->hour = bcd2dec(buf[2] & 0x3F);
+    dt->wday = (uint8_t)((buf[3] & 0x07) ? ((buf[3] & 0x07) - 1) : 0);
+    dt->mday = bcd2dec(buf[4] & 0x3F);
+    dt->mon  = bcd2dec(buf[5] & 0x1F);
+    dt->year = (uint16_t)(2000 + bcd2dec(buf[6]));
+
+    if (dt->wday > 6)  dt->wday = 0;
+    if (dt->mon < 1 || dt->mon > 12) dt->mon = 1;
+    if (dt->mday > 31) dt->mday = 1;
+
+    reg = 0x11;
+    uint8_t tbuf[2];
+    if (i2c_write_blocking(I2C_PORT, DS3231_ADDR, &reg, 1, true) != 1) return false;
+    if (i2c_read_blocking(I2C_PORT, DS3231_ADDR, tbuf, 2, false) != 2) return false;
+    float temp_c = (int8_t)tbuf[0] + ((tbuf[1] >> 6) * 0.25f);
+    dt->temp_f = temp_c * 9.0f / 5.0f + 32.0f;
+    return true;
+}
+
+bool rtc_write(int year, int mon, int mday,
+                       int hour, int min, int sec, int wday) {
+    uint8_t buf[8] = {
+        0x00,
+        dec2bcd((uint8_t)sec),
+        dec2bcd((uint8_t)min),
+        dec2bcd((uint8_t)hour),
+        (uint8_t)(wday & 0x07),
+        dec2bcd((uint8_t)mday),
+        dec2bcd((uint8_t)mon),
+        dec2bcd((uint8_t)(year - 2000))
+    };
+    if (i2c_write_blocking(I2C_PORT, DS3231_ADDR, buf, 8, false) != 8) {
+        return false;
+    }
+    uint8_t status[2] = { 0x0F, 0x00 };
+    return i2c_write_blocking(I2C_PORT, DS3231_ADDR, status, 2, false) == 2;
+}
+
+void rtc_clear_alarm(void) {
+    uint8_t status[2] = { 0x0F, 0x00 };
+    i2c_write_blocking(I2C_PORT, DS3231_ADDR, status, 2, false);
+    uint8_t ctrl[2] = { 0x0E, 0x04 }; // INTCN=1, A1IE=0
+    i2c_write_blocking(I2C_PORT, DS3231_ADDR, ctrl, 2, false);
+}
+
+void rtc_set_daily_alarm(uint8_t hour, uint8_t min) {
+    uint8_t status[2] = { 0x0F, 0x00 };
+    i2c_write_blocking(I2C_PORT, DS3231_ADDR, status, 2, false);
+
+    // Alarm 1: match sec=0, min, hour; ignore date (A1M4=1)
+    uint8_t alm[5] = { 0x07, 0x00, dec2bcd(min), dec2bcd(hour), 0x80 };
+    i2c_write_blocking(I2C_PORT, DS3231_ADDR, alm, 5, false);
+
+    uint8_t ctrl[2] = { 0x0E, 0x05 }; // INTCN=1, A1IE=1
+    i2c_write_blocking(I2C_PORT, DS3231_ADDR, ctrl, 2, false);
+}
+
+static int nth_sunday(int year, int mon, int n) {
+    int dow_1st = rtc_day_of_week(year, mon, 1);
+    int first_sun = 1 + ((7 - dow_1st) % 7);
+    return first_sun + (n - 1) * 7;
+}
+
+static bool is_leap_year(int y) {
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+
+int rtc_days_in_month(int y, int m) {
+    static const uint8_t dm[13] = { 0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (m == 2 && is_leap_year(y)) return 29;
+    return dm[m];
+}
+
+int rtc_day_of_week(int y, int m, int d) {
+    static const int t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    if (m < 3) y -= 1;
+    return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+}
+
+static void step_date(int *y, int *m, int *d, int delta) {
+    *d += delta;
+    if (*d > rtc_days_in_month(*y, *m)) {
+        *d = 1;
+        *m += 1;
+        if (*m > 12) { *m = 1; *y += 1; }
+    } else if (*d < 1) {
+        *m -= 1;
+        if (*m < 1) { *m = 12; *y -= 1; }
+        *d = rtc_days_in_month(*y, *m);
+    }
+}
+
+static bool is_us_dst_at_std(int y, int m, int d, int std_hour) {
+    if (m < 3 || m > 11) return false;
+    if (m > 3 && m < 11) return true;
+    if (m == 3) {
+        int start_day = nth_sunday(y, 3, 2);
+        return (d > start_day) || (d == start_day && std_hour >= 2);
+    }
+    int end_day = nth_sunday(y, 11, 1);
+    return (d < end_day) || (d == end_day && std_hour < 1);
+}
+
+bool rtc_apply_us_dst(const rtc_datetime_t *std_dt, rtc_datetime_t *local_dt) {
+    *local_dt = *std_dt;
+    bool dst = false;
+#if ENABLE_US_DST
+    dst = is_us_dst_at_std(std_dt->year, std_dt->mon, std_dt->mday, std_dt->hour);
+#endif
+    if (dst) {
+        int y = local_dt->year, m = local_dt->mon, d = local_dt->mday;
+        int h = local_dt->hour + 1;
+        if (h >= 24) {
+            h = 0;
+            step_date(&y, &m, &d, +1);
+        }
+        local_dt->year = (uint16_t)y;
+        local_dt->mon  = (uint8_t)m;
+        local_dt->mday = (uint8_t)d;
+        local_dt->hour = (uint8_t)h;
+    }
+    local_dt->wday = (uint8_t)((rtc_day_of_week(local_dt->year, local_dt->mon, local_dt->mday) + 6) % 7);
+    return dst;
+}
+
+uint8_t rtc_next_alarm_hour(const rtc_datetime_t *local_dt,
+                            uint8_t alarm_hour, uint8_t alarm_min) {
+#if !ENABLE_US_DST
+    (void)local_dt;
+    return alarm_hour;
+#else
+    int ty = local_dt->year, tm = local_dt->mon, td = local_dt->mday;
+    if ((local_dt->hour * 60 + local_dt->min) >= (alarm_hour * 60 + alarm_min)) {
+        step_date(&ty, &tm, &td, +1);
+    }
+
+    int cy = ty, cm = tm, cd = td, ch = alarm_hour;
+    if (ch > 0) {
+        ch -= 1;
+    } else {
+        ch = 23;
+        step_date(&cy, &cm, &cd, -1);
+    }
+    return is_us_dst_at_std(cy, cm, cd, ch) ? (uint8_t)ch : alarm_hour;
+#endif
+}
+
+bool rtc_arm_alarm_from_config(const rtc_datetime_t *local_dt_opt,
+                               uint8_t *out_rtc_hour) {
+    if (!g_config.alarm_enabled) {
+        rtc_clear_alarm();
+        return true;
+    }
+
+    rtc_datetime_t std_dt = {0}, local_dt = {0};
+    const rtc_datetime_t *dt = local_dt_opt;
+    if (!dt) {
+        if (!rtc_read(&std_dt)) {
+            return false;
+        }
+        rtc_apply_us_dst(&std_dt, &local_dt);
+        dt = &local_dt;
+    }
+
+    uint8_t rtc_h = rtc_next_alarm_hour(dt, g_config.alarm_hour, g_config.alarm_min);
+    rtc_set_daily_alarm(rtc_h, g_config.alarm_min);
+    if (out_rtc_hour) {
+        *out_rtc_hour = rtc_h;
+    }
+    return true;
+}
+=== END FILE: rtc_ds3231.c ===
+
+=== FILE: rtc_ds3231.h ===
+#pragma once
+
+#include <stdint.h>
+#include <stdbool.h>
+
+typedef struct {
+    uint8_t  sec, min, hour, wday, mday, mon;
+    uint16_t year;
+    float    temp_f;
+} rtc_datetime_t;
+
+extern const char *const RTC_DAYS[7];
+extern const char *const RTC_MONTHS[13];
+extern const char *const RTC_ORD_SUFFIX[32];
+
+bool    rtc_read(rtc_datetime_t *dt);
+bool    rtc_write(int year, int mon, int mday,
+                          int hour, int min, int sec, int wday);
+void    rtc_clear_alarm(void);
+void    rtc_set_daily_alarm(uint8_t hour, uint8_t min);
+
+int     rtc_days_in_month(int y, int m);
+int     rtc_day_of_week(int y, int m, int d); // 0 = Sun .. 6 = Sat
+
+bool    rtc_apply_us_dst(const rtc_datetime_t *std_dt, rtc_datetime_t *local_dt);
+uint8_t rtc_next_alarm_hour(const rtc_datetime_t *local_dt,
+                            uint8_t alarm_hour, uint8_t alarm_min);
+
+bool    rtc_arm_alarm_from_config(const rtc_datetime_t *local_dt_opt,
+        uint8_t *out_rtc_hour);
+=== END FILE: rtc_ds3231.h ===
+
+=== FILE: serial_cli.c ===
+#include "serial_cli.h"
+#include "board_pins.h"
+#include "config_store.h"
+#include "rtc_ds3231.h"
+#include "ssd1683.h"
+#include "alarm_audio.h"
+#include "quote_render.h"
+#include "songs/song_registry.h"
+
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <tusb.h>
+#include "pico/stdlib.h"
+#include "hardware/gpio.h"
+#include "hardware/structs/watchdog.h"
+
+#define SERIAL_TX_TIMEOUT_MS 40
+
+typedef struct {
+    const char *prefix;
+    bool (*handler)(const char *line);
+    bool triggers_refresh;
+} serial_cmd_t;
+
+static const Quote *s_current_quote = NULL;
+static const serial_cli_ctx_t *s_ctx = NULL;
+
+// --- Non-blocking TinyUSB CDC helpers ---
+bool serial_is_usb_host_active(void) {
+    return tud_mounted() && !tud_suspended();
+}
+
+static inline bool serial_is_ready(void) {
+    return serial_is_usb_host_active() && tud_cdc_connected();
+}
+
+static bool serial_write_bytes(const char *data, size_t len) {
+    if (!serial_is_ready() || len == 0) return false;
+    absolute_time_t deadline = make_timeout_time_ms(SERIAL_TX_TIMEOUT_MS);
+    size_t sent = 0;
+
+    while (sent < len) {
+        if (!serial_is_ready()) return false;
+        uint32_t avail = tud_cdc_write_available();
+        if (avail > 0) {
+            size_t chunk = len - sent;
+            if (chunk > avail) chunk = avail;
+            sent += tud_cdc_write(data + sent, (uint32_t)chunk);
+        }
+        tud_task();
+        if (sent < len && time_reached(deadline)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void serial_flush(void) {
+    if (!serial_is_ready()) return;
+    tud_cdc_write_flush();
+    tud_task();
+}
+
+static void serial_putchar(char c) {
+    serial_write_bytes(&c, 1);
+}
+
+void serial_printf(const char *fmt, ...) {
+    if (!serial_is_ready()) return;
+    char buf[256];
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (n <= 0) return;
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+    serial_write_bytes(buf, len);
+}
+
+static void serial_write_escaped(const char *s) {
+    if (!s || !serial_is_ready()) return;
+    for (; *s; s++) {
+        if (*s == '\n') {
+            if (!serial_write_bytes("\\n", 2)) return;
+        } else if (*s == '\r') {
+            continue;
+        } else if (*s == '\\') {
+            if (!serial_write_bytes("\\\\", 2)) return;
+        } else {
+            if (!serial_write_bytes(s, 1)) return;
+        }
+    }
+}
+
+static int serial_read_char_nonblocking(void) {
+    if (!serial_is_ready()) return PICO_ERROR_TIMEOUT;
+    tud_task();
+    if (!tud_cdc_available()) return PICO_ERROR_TIMEOUT;
+    int32_t ch = tud_cdc_read_char();
+    return (ch >= 0) ? (int)ch : PICO_ERROR_TIMEOUT;
+}
+
+void serial_send_quote(const Quote *q) {
+    if (!serial_is_ready()) return;
+    if (!q) {
+        serial_printf("Q:||||\n");
+        serial_flush();
+        return;
+    }
+    serial_write_bytes("Q:", 2);
+    serial_write_escaped(q->first     ? q->first     : "");
+    serial_putchar('|');
+    serial_write_escaped(q->time_case ? q->time_case : "");
+    serial_putchar('|');
+    serial_write_escaped(q->last      ? q->last      : "");
+    serial_putchar('|');
+    serial_write_escaped(q->title     ? q->title     : "");
+    serial_putchar('|');
+    serial_write_escaped(q->author    ? q->author    : "");
+    serial_putchar('\n');
+    serial_flush();
+}
+
+// --- Command Handlers ---
+static bool cmd_rtc_sync(const char *line) {
+    int year, mon, mday, hour, min, sec, wday;
+    if (sscanf(line, "T%d-%d-%d %d:%d:%d %d",
+               &year, &mon, &mday, &hour, &min, &sec, &wday) != 7) {
+        serial_printf("ERR: Expected TYYYY-MM-DD HH:MM:SS W (got '%s')\n", line);
+        return false;
+    }
+    if (year < 2000 || year > 2099 || mon < 1 || mon > 12 || mday < 1 || mday > 31 ||
+        hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 ||
+        wday < 1 || wday > 7) {
+        serial_printf("ERR: Date/time field out of range\n");
+        return false;
+    }
+    if (rtc_write(year, mon, mday, hour, min, sec, wday)) {
+        serial_printf("OK: %04d-%02d-%02d %02d:%02d:%02d (%s)\n",
+                      year, mon, mday, hour, min, sec, RTC_DAYS[wday - 1]);
+        return true;
+    }
+    serial_printf("ERR: I2C write to DS3231 failed\n");
+    return false;
+}
+
+static bool cmd_alarm_get(const char *line) {
+    (void)line;
+    rtc_datetime_t std_dt = {0}, local_dt = {0};
+    if (!g_config.alarm_enabled) {
+        serial_printf("OK: Alarm OFF (stored %02u:%02u local)\n", g_config.alarm_hour, g_config.alarm_min);
+    } else if (rtc_read(&std_dt)) {
+        rtc_apply_us_dst(&std_dt, &local_dt);
+        uint8_t rtc_h = rtc_next_alarm_hour(&local_dt, g_config.alarm_hour, g_config.alarm_min);
+        serial_printf("OK: Alarm ON at %02u:%02u local (next DS3231 %02u:%02u ST)\n",
+                      g_config.alarm_hour, g_config.alarm_min, rtc_h, g_config.alarm_min);
+    } else {
+        serial_printf("OK: Alarm ON at %02u:%02u local (RTC read failed)\n",
+                      g_config.alarm_hour, g_config.alarm_min);
+    }
+    return true;
+}
+
+static bool cmd_alarm_off(const char *line) {
+    (void)line;
+    g_config.alarm_enabled = false;
+    if (!config_store_save()) {
+        serial_printf("ERR: Failed to save config to flash\n");
+        return false;
+    }
+    rtc_clear_alarm();
+    app_redraw_now();
+    serial_printf("OK: Alarm disabled (stored %02u:%02u kept)\n",
+                  g_config.alarm_hour, g_config.alarm_min);
+    return true;
+}
+
+static bool cmd_alarm_on(const char *line) {
+    (void)line;    
+    rtc_datetime_t std_dt = {0}, local_dt = {0};
+    if (!rtc_read(&std_dt)) {
+        serial_printf("ERR: Alarm Not Enabled (RTC Read Failed)\n");
+        return false;
+    }
+    g_config.alarm_enabled = true;
+    if (!config_store_save()) {
+        serial_printf("ERR: Failed to save config to flash\n");
+        return false;
+    }
+
+    watchdog_hw->scratch[1] = 0u;
+
+    uint8_t rtc_h = 0;
+    if (!rtc_arm_alarm_from_config(NULL, &rtc_h)) {
+        serial_printf("ERR: Alarm saved ON, RTC read failed to arm Alarm 1\n");
+        return false;
+    }
+    
+    app_redraw_now();
+    serial_printf("OK: Alarm ON at %02u:%02u local (next DS3231 %02u:%02u ST)\n",
+                g_config.alarm_hour, g_config.alarm_min, rtc_h, g_config.alarm_min);
+    return true;
+}
+
+static bool cmd_alarm_set(const char *line) {
+    int hour = 0, min = 0;
+    char trail = '\0';
+    if (sscanf(line, "A%d:%d%c", &hour, &min, &trail) != 2 ||
+        hour < 0 || hour > 23 || min < 0 || min > 59) {
+        serial_printf("ERR: Expected AHH:MM, AON, AOFF, or A? (got '%s')\n", line);
+        return false;
+    }
+    g_config.alarm_hour = (uint8_t)hour;
+    g_config.alarm_min  = (uint8_t)min;
+    if (!config_store_save()) {
+        serial_printf("ERR: Failed to save config to flash\n");
+        return false;
+    }
+
+    if (!g_config.alarm_enabled) {
+        rtc_arm_alarm_from_config(NULL, NULL);
+        serial_printf("OK: Alarm time updated to %02u:%02u local (alarm remains OFF)\n",
+                    g_config.alarm_hour, g_config.alarm_min);
+        return true;
+    }
+    watchdog_hw->scratch[1] = 0u;
+    uint8_t rtc_h = 0;
+    if (!rtc_arm_alarm_from_config(NULL, &rtc_h)) {
+        serial_printf("OK: Alarm saved (%02u:%02u), ERR: RTC read failed to arm Alarm 1\n",
+                    g_config.alarm_hour, g_config.alarm_min);
+        return false;
+    }
+    
+    app_redraw_now();
+    serial_printf("OK: Alarm set to %02u:%02u local (next DS3231 %02u:%02u ST)\n",
+                g_config.alarm_hour, g_config.alarm_min, rtc_h, g_config.alarm_min);
+    return true;
+}
+
+static bool cmd_loops_get(const char *line) {
+    (void)line;
+    serial_printf("OK: Loops %u\n", g_config.alarm_loops);
+    return true;
+}
+
+static bool cmd_loops_set(const char *line) {
+    int loops = 0;
+    char trail = '\0';
+    if (sscanf(line + 2, "%d%c", &loops, &trail) != 1 ||
+        loops < ALARM_LOOPS_MIN || loops > ALARM_LOOPS_MAX) {
+        serial_printf("ERR: Expected L <%d-%d>\n", ALARM_LOOPS_MIN, ALARM_LOOPS_MAX);
+        return false;
+    }
+    g_config.alarm_loops = (uint8_t)loops;
+    if (!config_store_save()) {
+        serial_printf("ERR: Failed to save config to flash\n");
+        return false;
+    }
+    serial_printf("OK: Loops set to %u\n", g_config.alarm_loops);
+    return true;
+}
+
+static bool cmd_vol_get(const char *line) {
+    (void)line;
+    serial_printf("OK: Volume %u\n", g_config.alarm_volume);
+    return true;
+}
+
+static bool cmd_vol_set(const char *line) {
+    int vol = 0;
+    char trail = '\0';
+    if (sscanf(line + 2, "%d%c", &vol, &trail) != 1 ||
+        vol < ALARM_VOL_MIN || vol > ALARM_VOL_MAX) {
+        serial_printf("ERR: Expected V <%d-%d>\n", ALARM_VOL_MIN, ALARM_VOL_MAX);
+        return false;
+    }
+    g_config.alarm_volume = (uint8_t)vol;
+    if (!config_store_save()) {
+        serial_printf("ERR: Failed to save config to flash\n");
+        return false;
+    }
+    serial_printf("OK: Volume set to %u\n", g_config.alarm_volume);
+    return true;
+}
+
+static bool cmd_song_list(const char *line) {
+    (void)line;
+    serial_printf("OK: Songs");
+    for (size_t i = 0; i < SONG_COUNT; i++) {
+        serial_printf(" %u=%s%s", (unsigned)i, SONG_LIST[i].name,
+                      (i + 1 < SONG_COUNT) ? "|" : "");
+    }
+    serial_printf("\n");
+    return true;
+}
+
+static bool cmd_song_get(const char *line) {
+    (void)line;
+    uint8_t idx = (g_config.alarm_song < SONG_COUNT) ? g_config.alarm_song : 0;
+    serial_printf("OK: Song %u (%s)\n", idx, SONG_LIST[idx].name);
+    return true;
+}
+
+static bool cmd_song_set(const char *line) {
+    int idx = 0;
+    char trail = '\0';
+    if (sscanf(line + 2, "%d%c", &idx, &trail) != 1 ||
+        idx < 0 || idx >= (int)SONG_COUNT) {
+        serial_printf("ERR: Expected S <0-%u>\n", (unsigned)(SONG_COUNT - 1));
+        return false;
+    }
+    g_config.alarm_song = (uint8_t)idx;
+    if (!config_store_save()) {
+        serial_printf("ERR: Failed to save config to flash\n");
+        return false;
+    }
+    serial_printf("OK: Song set to %u (%s)\n", g_config.alarm_song, SONG_LIST[idx].name);
+    return true;
+}
+
+static bool cmd_bday_get(const char *line) {
+    (void)line;
+    serial_printf("OK: Birthday %04u-%02u-%02u\n",
+                  g_config.bday_year, g_config.bday_month, g_config.bday_day);
+    return true;
+}
+
+static bool cmd_bday_set(const char *line) {
+    int year = 0, mon = 0, day = 0;
+    char trail = '\0';
+    if (sscanf(line, "B%d-%d-%d%c", &year, &mon, &day, &trail) == 3) {
+        if (year < 1900 || year > 2100 || mon < 1 || mon > 12 ||
+            day < 1 || day > rtc_days_in_month(year, mon)) {
+            serial_printf("ERR: Birthday date out of range\n");
+            return false;
+        }
+        g_config.bday_year  = (uint16_t)year;
+        g_config.bday_month = (uint8_t)mon;
+        g_config.bday_day   = (uint8_t)day;
+    } else if (sscanf(line, "B%d-%d%c", &mon, &day, &trail) == 2 &&
+               mon >= 1 && mon <= 12 && day >= 1 && day <= rtc_days_in_month(g_config.bday_year, mon)) {
+        g_config.bday_month = (uint8_t)mon;
+        g_config.bday_day   = (uint8_t)day;
+    } else {
+        serial_printf("ERR: Expected BYYYY-MM-DD, BMM-DD, or B? (got '%s')\n", line);
+        return false;
+    }
+
+    if (!config_store_save()) {
+        serial_printf("ERR: Failed to save config to flash\n");
+        return false;
+    }
+    
+    app_redraw_now();
+    serial_printf("OK: Birthday set to %04u-%02u-%02u\n",
+                  g_config.bday_year, g_config.bday_month, g_config.bday_day);
+    return true;
+}
+
+static bool cmd_msg_get(const char *line) {
+    (void)line;
+    serial_printf("OK: BirthdayMsg \"%s\"\n", g_config.bday_msg);
+    return true;
+}
+
+static bool cmd_msg_set(const char *line) {
+    const char *msg = line + 2;
+    while (*msg == ' ') msg++;
+    if (*msg == '\0') {
+        serial_printf("ERR: Birthday message cannot be empty\n");
+        return false;
+    }
+    if (strpbrk(msg, "\r\n|") != NULL) {
+        serial_printf("ERR: Invalid characters in message\n");
+        return false;
+    }
+    if (strlen(msg) > BDAY_MSG_MAX_LEN) {
+        serial_printf("ERR: Message too long (max %d chars)\n", BDAY_MSG_MAX_LEN);
+        return false;
+    }
+    strncpy(g_config.bday_msg, msg, BDAY_MSG_MAX_LEN);
+    g_config.bday_msg[BDAY_MSG_MAX_LEN] = '\0';
+    if (!config_store_save()) {
+        serial_printf("ERR: Failed to save config to flash\n");
+        return false;
+    }
+    
+    app_redraw_now();
+    serial_printf("OK: BirthdayMsg set to %s\n", g_config.bday_msg);
+    return true;
+}
+
+static bool cmd_quote_get(const char *line) {
+    (void)line;
+    serial_send_quote(s_current_quote);
+    return true;
+}
+
+static bool cmd_temp_get(const char *line) {
+    (void)line;
+    rtc_datetime_t dt = {0};
+    if (rtc_read(&dt)) {
+        serial_printf("OK: Temp %.1f F\n", dt.temp_f);
+        return true;
+    }
+    serial_printf("ERR: Failed to read DS3231 temperature\n");
+    return false;
+}
+
+static bool cmd_batt_get(const char *line) {
+    (void)line;
+    if (!s_ctx || !s_ctx->read_battery) {
+        serial_printf("ERR: Battery reader unavailable\n");
+        return false;
+    }
+    float batt_pct = 0.0f;
+    uint8_t batt_tile = 0;
+    bool chrg = false;
+    s_ctx->read_battery(&batt_pct, &batt_tile, &chrg);
+    serial_printf("OK: Battery %.0f%%\n", batt_pct * 100.0f);
+    return true;
+}
+
+static bool cmd_clear_dsp(const char *line) {
+    (void)line;
+    serial_printf("OK: Clearing display...\n");
+    serial_flush();
+    epd_init();
+    epd_clear_screen_full();
+    epd_deep_sleep();
+    serial_printf("OK: Display cleared\n");
+    return true;
+}
+
+static bool cmd_dsp_get(const char *line) {
+    (void)line;
+#if DISPLAY_MODE_GDEY042T81
+    serial_printf("OK: Display BW\n");
+#else
+    serial_printf("OK: Display BWR\n");
+#endif
+    return true;
+}
+
+static bool cmd_alarm_play(const char *line) {
+    int song_idx = g_config.alarm_song;
+    int vol_pct  = g_config.alarm_volume;
+
+    // Optional args: "AP <song_idx> <volume_pct>" (or just "AP" to use saved config)
+    const char *args = line + 2;
+    while (*args == ' ') args++;
+    if (*args != '\0') {
+        int parsed_song = 0, parsed_vol = 0;
+        int n = sscanf(args, "%d %d", &parsed_song, &parsed_vol);
+        if (n < 1 || parsed_song < 0 || parsed_song >= (int)SONG_COUNT) {
+            serial_printf("ERR: Expected PLAY [<song 0-%u> [<vol 0-100>]]\n",
+                          (unsigned)(SONG_COUNT - 1));
+            return false;
+        }
+        song_idx = parsed_song;
+        if (n >= 2) {
+            if (parsed_vol < ALARM_VOL_MIN || parsed_vol > ALARM_VOL_MAX) {
+                serial_printf("ERR: Volume must be 0-100\n");
+                return false;
+            }
+            vol_pct = parsed_vol;
+        }
+    }
+
+    alarm_audio_play(1, (uint8_t)song_idx, (uint8_t)vol_pct); // 1 loop preview
+    serial_printf("OK: Playing song %d (%s) at %d%%\n",
+                  song_idx, SONG_LIST[song_idx].name, vol_pct);
+    return true;
+}
+
+static bool cmd_alarm_stop(const char *line) {
+    (void)line;
+    alarm_audio_stop();
+    serial_printf("OK: Audio stopped\n");
+    return true;
+}
+
+static bool cmd_bday_prev(const char *line) {
+    const char *args = line + 2;
+    while (*args == ' ') args++;
+
+    if (*args == '\0') {
+        quote_render_set_bday_preview(NULL);
+        app_redraw_now();
+        serial_printf("OK: Birthday preview cleared\n");
+        return true;
+    }
+
+    static char preview_buf[BDAY_MSG_MAX_LEN + 1];
+    snprintf(preview_buf, sizeof(preview_buf), "%s", args);
+    quote_render_set_bday_preview(preview_buf);
+    app_redraw_now();
+    serial_printf("OK: Previewing birthday message\n");
+    return true;
+}
+
+static bool cmd_wake_get(const char *line) {
+    (void)line;
+    serial_printf("OK: Wake %s\n", app_wake_reason_str());
+    return true;
+}
+
+// --- Dispatch Table (put longer prefixes before shorter ones!) ---
+static const serial_cmd_t CMD_TABLE[] = {
+    { "T",    cmd_rtc_sync,   true  },
+    { "A?",   cmd_alarm_get,  false },
+    { "AON",  cmd_alarm_on,   false },
+    { "AOFF", cmd_alarm_off,  false },    
+    { "AP",   cmd_alarm_play, false },
+    { "AS",   cmd_alarm_stop, false },
+    { "A",    cmd_alarm_set,  false },
+    { "L?",   cmd_loops_get,  false },
+    { "L ",   cmd_loops_set,  false },
+    { "V?",   cmd_vol_get,    false },
+    { "V ",   cmd_vol_set,    false },
+    { "SL?",  cmd_song_list,  false },
+    { "S?",   cmd_song_get,   false },
+    { "S ",   cmd_song_set,   false },
+    { "B?",   cmd_bday_get,   false },
+    { "BP",   cmd_bday_prev,  false },
+    { "B",    cmd_bday_set,   false },
+    { "M?",   cmd_msg_get,    false },
+    { "M ",   cmd_msg_set,    false },
+    { "Q?",   cmd_quote_get,  false },
+    { "K?",   cmd_temp_get,   false },
+    { "P?",   cmd_batt_get,   false },
+    { "C",    cmd_clear_dsp,  false },
+    { "D?",   cmd_dsp_get,    false },
+    { "W?",   cmd_wake_get,   false },
+};
+
+static bool dispatch_command(const char *line) {
+    for (size_t i = 0; i < sizeof(CMD_TABLE) / sizeof(CMD_TABLE[0]); i++) {
+        size_t plen = strlen(CMD_TABLE[i].prefix);
+        if (strncmp(line, CMD_TABLE[i].prefix, plen) == 0) {
+            bool ok = CMD_TABLE[i].handler(line);
+            serial_flush();
+            return ok && CMD_TABLE[i].triggers_refresh;
+        }
+    }
+    serial_printf("ERR: Unknown command '%s'\n", line);
+    serial_flush();
+    return false;
+}
+
+static char s_line[128];
+static size_t s_line_pos = 0;
+static bool s_discard_until_eol = false;
+
+void serial_cli_session_begin(const Quote *current_quote, const serial_cli_ctx_t *ctx) {
+    s_current_quote = current_quote;
+    s_ctx = ctx;
+    s_line_pos = 0;
+    s_discard_until_eol = false;
+
+    while (serial_read_char_nonblocking() != PICO_ERROR_TIMEOUT) {
+        // discard stale bytes
+    }
+
+    if (serial_is_usb_host_active()) {
+        serial_send_quote(current_quote);
+        serial_printf("USB active: serial ready (T... | A... | L... | V... | S... | B... | M... | Q? | K? | P?)...\n");
+        serial_flush();
+    }
+}
+
+bool serial_cli_poll_step(void) {
+    tud_task();
+    if (!serial_is_usb_host_active()) {
+        return false;
+    }
+
+    int ch;
+    while ((ch = serial_read_char_nonblocking()) != PICO_ERROR_TIMEOUT) {
+        if (ch == '\r' || ch == '\n') {
+            if (s_discard_until_eol) {
+                s_discard_until_eol = false;
+                s_line_pos = 0;
+                continue;
+            }
+            if (s_line_pos > 0) {
+                s_line[s_line_pos] = '\0';
+                s_line_pos = 0;
+                if (dispatch_command(s_line)) {
+                    sleep_ms(50);
+                    return true;
+                }
+            }
+        } else if (s_discard_until_eol) {
+            continue;
+        } else if (s_line_pos < sizeof(s_line) - 1) {
+            s_line[s_line_pos++] = (char)ch;
+        } else {
+            s_discard_until_eol = true;
+            s_line_pos = 0;
+        }
+    }
+    return false;
+}
+=== END FILE: serial_cli.c ===
+
+=== FILE: serial_cli.h ===
+#pragma once
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "generated_headers/quotes.h"
+
+typedef struct {
+    void (*read_battery)(float *out_pct, uint8_t *out_tile, bool *out_chrg);
+} serial_cli_ctx_t;
+
+bool serial_is_usb_host_active(void);
+void serial_printf(const char *fmt, ...);
+void serial_flush(void);
+void serial_send_quote(const Quote *q);
+
+// Call once when entering an interactive session (after waking/drawing)
+void serial_cli_session_begin(const Quote *current_quote, const serial_cli_ctx_t *ctx);
+
+// Non-blocking poll; returns true if a command triggered a screen refresh
+bool serial_cli_poll_step(void);
+
+// Redraws the display immediately on B/W (GDEY042T81) panels only
+void app_redraw_now(void);
+
+const char *app_wake_reason_str(void);
+=== END FILE: serial_cli.h ===
+
+=== FILE: ssd1683.c ===
+#include "ssd1683.h"
+#include <stdio.h>
+#include <string.h>
+#include "pico/stdlib.h"
+#include "hardware/spi.h"
+#include "hardware/dma.h"
+#include "hardware/gpio.h"
+
+// Exact Feather RP2040 ThinkInk pins
+#define EPD_SPI_PORT spi0
+#define PIN_EPD_SCK  22
+#define PIN_EPD_MOSI 23
+#define PIN_EPD_CS   19
+#define PIN_EPD_DC   18
+#define PIN_EPD_RST  17
+#define PIN_EPD_BUSY 16
+
+static uint8_t prev_bw_buf[EPD_BUF_LEN];
+static uint8_t bw_buf[EPD_BUF_LEN];  // 1 = White, 0 = Black (or Red on 3-color)
+static uint8_t red_buf[EPD_BUF_LEN]; // 1 = Accent (Red on 3-color / Gray on GDEY042T81), 0 = normal B/W
+
+static int  dma_tx_chan    = -1;
+static bool hw_initialized = false;
+
+#if DISPLAY_MODE_GDEY042T81
+// 233-byte SSD1683 4-gray LUT for GDEY042T81
+// Bytes 0..226: 0x32 LUT | 227: 0x3F (EOPT) | 228: 0x03 (VGH) | 229..231: 0x04 (VSH1/VSH2/VSL) | 232: 0x2C (VCOM)
+static const uint8_t GDEY042T81_LUT_4GRAY[233] = {
+    // Group 0 (42 bytes)
+    0x01, 0x03, 0x08, 0x05, 0x02, 0x01, 0x01,
+    0x01, 0x06, 0x01, 0x06, 0x01, 0x01, 0x01,
+    0x01, 0x08, 0x03, 0x02, 0x04, 0x01, 0x01,
+    0x01, 0x04, 0x04, 0x02, 0x00, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+
+    // Group 1 (42 bytes)
+    0x01, 0x03, 0x08, 0x05, 0x02, 0x01, 0x01,
+    0x01, 0x46, 0x01, 0x86, 0x01, 0x01, 0x01,
+    0x01, 0x48, 0x03, 0x82, 0x84, 0x01, 0x01,
+    0x01, 0x84, 0x84, 0x82, 0x00, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+
+    // Group 2 (42 bytes)
+    0x01, 0x03, 0x08, 0x85, 0x02, 0x01, 0x01,
+    0x01, 0x46, 0x01, 0x86, 0x01, 0x01, 0x01,
+    0x01, 0x48, 0x83, 0x82, 0x04, 0x01, 0x01,
+    0x01, 0x04, 0x04, 0x02, 0x00, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+
+    // Group 3 (42 bytes)
+    0x01, 0x83, 0x08, 0x85, 0x02, 0x01, 0x01,
+    0x01, 0x46, 0x01, 0x86, 0x01, 0x01, 0x01,
+    0x01, 0x48, 0x83, 0x02, 0x04, 0x01, 0x01,
+    0x01, 0x04, 0x04, 0x02, 0x00, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+
+    // Group 4 (42 bytes)
+    0x01, 0x83, 0x88, 0x85, 0x02, 0x01, 0x01,
+    0x01, 0x46, 0x01, 0x86, 0x01, 0x01, 0x01,
+    0x01, 0x48, 0x03, 0x42, 0x04, 0x01, 0x01,
+    0x01, 0x04, 0x04, 0x42, 0x00, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+
+    // Reserved + Frame Rate / Repeat (17 bytes)
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x00,
+
+    // Tail registers (6 bytes: EOPT, VGH, VSH1, VSH2, VSL, VCOM)
+    0x22, 0x17, 0x41, 0xA8, 0x32, 0x3C
+};
+#endif
+
+static void epd_wait_busy(void) {
+    while (gpio_get(PIN_EPD_BUSY)) {
+        watchdog_update();
+        tight_loop_contents();
+    }
+}
+
+static void epd_cmd(uint8_t cmd) {
+    gpio_put(PIN_EPD_DC, 0);
+    gpio_put(PIN_EPD_CS, 0);
+    spi_write_blocking(EPD_SPI_PORT, &cmd, 1);
+    gpio_put(PIN_EPD_CS, 1);
+}
+
+static void epd_data(const uint8_t *data, size_t len) {
+    gpio_put(PIN_EPD_DC, 1);
+    gpio_put(PIN_EPD_CS, 0);
+    if (len >= 64 && dma_tx_chan >= 0) {
+        dma_channel_config c = dma_channel_get_default_config(dma_tx_chan);
+        channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
+        channel_config_set_dreq(&c, spi_get_dreq(EPD_SPI_PORT, true));
+        channel_config_set_read_increment(&c, true);
+        channel_config_set_write_increment(&c, false);
+        dma_channel_configure(dma_tx_chan, &c, &spi_get_hw(EPD_SPI_PORT)->dr, data, len, true);
+        dma_channel_wait_for_finish_blocking(dma_tx_chan);
+        while (spi_is_busy(EPD_SPI_PORT)) tight_loop_contents();
+    } else {
+        spi_write_blocking(EPD_SPI_PORT, data, len);
+    }
+    gpio_put(PIN_EPD_CS, 1);
+}
+
+static void epd_data_byte(uint8_t b) {
+    epd_data(&b, 1);
+}
+
+static void epd_set_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
+    uint8_t x_win[2] = { (uint8_t)(x0 / 8), (uint8_t)(x1 / 8) };
+    epd_cmd(0x44);
+    epd_data(x_win, 2);
+
+    uint8_t y_win[4] = {
+        (uint8_t)(y0 & 0xFF), (uint8_t)(y0 >> 8),
+        (uint8_t)(y1 & 0xFF), (uint8_t)(y1 >> 8)
+    };
+    epd_cmd(0x45);
+    epd_data(y_win, 4);
+
+    epd_cmd(0x4E);
+    epd_data_byte((uint8_t)(x0 / 8));
+
+    uint8_t y_cnt[2] = { (uint8_t)(y0 & 0xFF), (uint8_t)(y0 >> 8) };
+    epd_cmd(0x4F);
+    epd_data(y_cnt, 2);
+}
+
+#if DISPLAY_MODE_GDEY042T81
+static void ssd1683_load_lut_233(const uint8_t lut[233]) {
+    epd_cmd(0x32);
+    epd_data(lut, 227);      // Bytes 0..226: LUTC + color LUTs + FR + XON
+
+    epd_cmd(0x3F);
+    epd_data_byte(lut[227]); // EOPT
+
+    epd_cmd(0x03);
+    epd_data_byte(lut[228]); // VGH
+
+    epd_cmd(0x04);
+    epd_data(&lut[229], 3);  // VSH1, VSH2, VSL
+
+    epd_cmd(0x2C);
+    epd_data_byte(lut[232]); // VCOM
+}
+#endif
+
+void epd_init(void) {
+    if (!hw_initialized) {
+        spi_init(EPD_SPI_PORT, 10 * 1000 * 1000); // 10 MHz (~12 ms per 15 KB plane)
+        gpio_set_function(PIN_EPD_SCK, GPIO_FUNC_SPI);
+        gpio_set_function(PIN_EPD_MOSI, GPIO_FUNC_SPI);
+
+        gpio_init(PIN_EPD_CS);   gpio_set_dir(PIN_EPD_CS, GPIO_OUT);   gpio_put(PIN_EPD_CS, 1);
+        gpio_init(PIN_EPD_DC);   gpio_set_dir(PIN_EPD_DC, GPIO_OUT);
+        gpio_init(PIN_EPD_RST);  gpio_set_dir(PIN_EPD_RST, GPIO_OUT);
+        gpio_init(PIN_EPD_BUSY); gpio_set_dir(PIN_EPD_BUSY, GPIO_IN);
+
+        dma_tx_chan = dma_claim_unused_channel(true);
+        hw_initialized = true;
+    }
+
+    // Hardware reset (also wakes controller out of deep sleep)
+    gpio_put(PIN_EPD_RST, 0);
+    sleep_ms(10);
+    gpio_put(PIN_EPD_RST, 1);
+    sleep_ms(10);
+    epd_wait_busy();
+
+    epd_cmd(0x12); // Software reset
+    epd_wait_busy();
+
+    // Driver output control: 300 gates (0x012B = 299)
+    epd_cmd(0x01);
+    uint8_t drv[3] = { 0x2B, 0x01, 0x00 };
+    epd_data(drv, 3);
+
+    epd_cmd(0x11); // Data entry mode: X inc, Y inc
+    epd_data_byte(0x03);
+
+    epd_cmd(0x3C); // Border waveform: white
+    epd_data_byte(0x05);
+
+    epd_cmd(0x21); // Display update control 1: normal BW & RED RAM
+    uint8_t ctrl1[2] = { 0x00, 0x00 };
+    epd_data(ctrl1, 2);
+
+    epd_cmd(0x18); // Internal temperature sensor
+    epd_data_byte(0x80);
+
+    epd_set_window(0, 0, EPD_WIDTH - 1, EPD_HEIGHT - 1);
+    epd_clear_buffers(EPD_COLOR_WHITE);
+}
+
+void epd_clear_buffers(epd_color_t color) {
+    memset(bw_buf,  (color == EPD_COLOR_WHITE) ? 0xFF : 0x00, EPD_BUF_LEN);
+    memset(red_buf, (color == EPD_COLOR_RED)   ? 0xFF : 0x00, EPD_BUF_LEN);
+}
+
+void epd_draw_pixel(int x, int y, epd_color_t color) {
+    if (x < 0 || x >= EPD_WIDTH || y < 0 || y >= EPD_HEIGHT) return;
+    size_t idx = ((size_t)y * (EPD_WIDTH / 8)) + (size_t)(x >> 3);
+    uint8_t mask = (uint8_t)(0x80 >> (x & 7));
+
+#if !DISPLAY_MODE_GDEY042T81
+    if (color == EPD_COLOR_BLACK) {
+        bw_buf[idx]  &= ~mask; // BW = 0
+        red_buf[idx] &= ~mask; // R  = 0
+    } else if (color == EPD_COLOR_RED) {
+        bw_buf[idx]  &= ~mask; // BW = 0
+        red_buf[idx] |= mask;  // R  = 1 (native red accent)
+    } else {
+        bw_buf[idx]  |= mask;  // BW = 1
+        red_buf[idx] &= ~mask; // R  = 0
+    }
+#else
+    if (color == EPD_COLOR_BLACK) {
+        bw_buf[idx]  &= ~mask; // BW = 0
+        red_buf[idx] &= ~mask; // R  = 0
+    } else if (color == EPD_COLOR_RED) {
+        bw_buf[idx]  |= mask;  // BW = 1
+        red_buf[idx] |= mask;  // R  = 1 (gray accent)
+    } else {
+        bw_buf[idx]  |= mask;  // BW = 1
+        red_buf[idx] &= ~mask; // R  = 0
+    }
+#endif
+}
+
+void epd_clear_screen_full(void) {
+    epd_cmd(0x3C);
+    epd_data_byte(0x05); // White border
+
+    epd_cmd(0x21);
+    uint8_t ctrl1[2] = { 0x00, 0x00 };
+    epd_data(ctrl1, 2);
+
+    // Pass 1: Drive all pixels from WHITE (0x26=0xFF) -> BLACK (0x24=0x00)
+    epd_set_window(0, 0, EPD_WIDTH - 1, EPD_HEIGHT - 1);
+    memset(bw_buf, 0xFF, EPD_BUF_LEN);
+    epd_cmd(0x26); epd_data(bw_buf, EPD_BUF_LEN);
+    memset(bw_buf, 0x00, EPD_BUF_LEN);
+    epd_cmd(0x24); epd_data(bw_buf, EPD_BUF_LEN);
+    epd_cmd(0x22); epd_data_byte(0xFF); // Mode 2 (B/W)
+    epd_cmd(0x20);
+    epd_wait_busy();
+
+    // Pass 2: Drive all pixels from BLACK (0x26=0x00) -> WHITE (0x24=0xFF)
+    epd_set_window(0, 0, EPD_WIDTH - 1, EPD_HEIGHT - 1);
+    memset(bw_buf, 0x00, EPD_BUF_LEN);
+    epd_cmd(0x26); epd_data(bw_buf, EPD_BUF_LEN);
+    memset(bw_buf, 0xFF, EPD_BUF_LEN);
+    epd_cmd(0x24); epd_data(bw_buf, EPD_BUF_LEN);
+    epd_cmd(0x22); epd_data_byte(0xFF); // Mode 2 (B/W)
+    epd_cmd(0x20);
+    epd_wait_busy();
+}
+
+void epd_update(void) {
+    epd_set_window(0, 0, EPD_WIDTH - 1, EPD_HEIGHT - 1);
+
+    epd_cmd(0x21);
+    uint8_t ctrl1[2] = { 0x00, 0x00 };
+    epd_data(ctrl1, 2);
+
+#if !DISPLAY_MODE_GDEY042T81
+    // Original 3-color display: ZJY400300-042CABMFGN-R (SSD1683)
+    // Always full 3-color factory OTP refresh (red accent)
+    epd_cmd(0x3C);
+    epd_data_byte(0x05); // White border
+
+    epd_cmd(0x24);
+    epd_data(bw_buf, EPD_BUF_LEN);
+    epd_cmd(0x26);
+    epd_data(red_buf, EPD_BUF_LEN);
+
+    epd_cmd(0x22);
+    epd_data_byte(0xF7); // Full factory 3-color OTP refresh
+#else
+    // New B/W 4-gray display: GDEY042T81 (SSD1683)
+    // Single-pass native 4-gray refresh (gray accent)
+    epd_cmd(0x3C);
+    epd_data_byte(0x03); // high-Z
+
+    ssd1683_load_lut_233(GDEY042T81_LUT_4GRAY);
+
+    // 2-bit gray mapping per pixel (0x24 = BW RAM, 0x26 = RED RAM):
+    //   Black  (bw=0, red=0) -> 0x24=0, 0x26=0
+    //   Accent (bw=1, red=1) -> 0x24=1, 0x26=0  (Dark Gray)
+    //   White  (bw=1, red=0) -> 0x24=1, 0x26=1
+    epd_cmd(0x24);
+    epd_data(bw_buf, EPD_BUF_LEN);
+
+    for (size_t i = 0; i < EPD_BUF_LEN; i++) {
+        prev_bw_buf[i] = (uint8_t)(bw_buf[i] & ~red_buf[i]);
+    }
+    epd_cmd(0x26);
+    epd_data(prev_bw_buf, EPD_BUF_LEN);
+
+    epd_cmd(0x22);
+    epd_data_byte(0xCF); // Execute custom 4-gray LUT in Display Mode 1
+
+    memcpy(prev_bw_buf, bw_buf, EPD_BUF_LEN); // save for partial updates
+#endif
+
+    epd_cmd(0x20); // Master activation
+    epd_wait_busy();
+}
+
+void epd_deep_sleep(void) {
+    epd_cmd(0x10);
+    epd_data_byte(0x01); // Deep sleep mode 1 (retains RAM)
+    sleep_ms(10);        // Allow SSD1683 to latch deep sleep before parking SPI
+}
+
+void epd_power_down_pins(void) {
+    if (hw_initialized) {
+        spi_deinit(EPD_SPI_PORT);
+        hw_initialized = false;
+    }
+
+    const uint high_pins[2] = { PIN_EPD_CS, PIN_EPD_RST };
+    for (int i = 0; i < 2; i++) {
+        gpio_set_function(high_pins[i], GPIO_FUNC_SIO);
+        gpio_set_dir(high_pins[i], GPIO_OUT);
+        gpio_put(high_pins[i], 1);
+        gpio_disable_pulls(high_pins[i]);
+    }
+
+    const uint low_pins[3] = { PIN_EPD_SCK, PIN_EPD_MOSI, PIN_EPD_DC };
+    for (int i = 0; i < 3; i++) {
+        gpio_set_function(low_pins[i], GPIO_FUNC_SIO);
+        gpio_set_dir(low_pins[i], GPIO_OUT);
+        gpio_put(low_pins[i], 0);
+        gpio_disable_pulls(low_pins[i]);
+    }
+
+    gpio_set_function(PIN_EPD_BUSY, GPIO_FUNC_SIO);
+    gpio_set_dir(PIN_EPD_BUSY, GPIO_IN);
+    gpio_disable_pulls(PIN_EPD_BUSY);
+}
+
+void epd_update_partial(void) {
+#if DISPLAY_MODE_GDEY042T81
+    epd_set_window(0, 0, EPD_WIDTH - 1, EPD_HEIGHT - 1);
+
+    epd_cmd(0x3C);
+    epd_data_byte(0x80); // Border follows during partial
+
+    epd_cmd(0x21);
+    uint8_t ctrl1[2] = { 0x00, 0x00 };
+    epd_data(ctrl1, 2);
+
+    // Explicitly tell SSD1683 what the OLD frame was (0x26) and NEW frame is (0x24)
+    epd_cmd(0x26);
+    epd_data(prev_bw_buf, EPD_BUF_LEN);
+
+    epd_cmd(0x24);
+    epd_data(bw_buf, EPD_BUF_LEN);
+
+    epd_cmd(0x22);
+    epd_data_byte(0xFF); // Partial B/W update
+    epd_cmd(0x20);
+    epd_wait_busy();
+
+    // Update saved baseline for the next button press
+    memcpy(prev_bw_buf, bw_buf, EPD_BUF_LEN);
+#else
+    epd_update();
+#endif
+}
+=== END FILE: ssd1683.c ===
+
+=== FILE: ssd1683.h ===
+#pragma once
+
+#include "hardware/watchdog.h"
+
+#define EPD_WIDTH   400
+#define EPD_HEIGHT  300
+#define EPD_BUF_LEN ((EPD_WIDTH / 8) * EPD_HEIGHT) // 15,000 bytes per plane
+
+typedef enum {
+    EPD_COLOR_WHITE = 0,
+    EPD_COLOR_BLACK = 1,
+    EPD_COLOR_RED   = 2  // Red on ZJY400300-042CABMFGN-R, Gray on GDEY042T81
+} epd_color_t;
+
+#if DISPLAY_MODE_GDEY042T81
+#define EPD_ACCENT_COLOR EPD_COLOR_BLACK
+#else
+#define EPD_ACCENT_COLOR EPD_COLOR_RED
+#endif
+
+void epd_init(void);
+void epd_clear_buffers(epd_color_t color);
+void epd_draw_pixel(int x, int y, epd_color_t color);
+void epd_clear_screen_full(void);
+void epd_update(void);
+void epd_deep_sleep(void);
+void epd_power_down_pins(void);
+void epd_update_partial(void);
+=== END FILE: ssd1683.h ===
+
+=== FILE: quote-clock/app.js ===
+(() => {
+  "use strict";
+
+  const {
+    pad2,
+    WEEKDAYS,
+    MONTHS,
+    ordinal,
+    format12Hour,
+    timeNowStamp,
+    isLocalDstActive,
+    getShortTzName,
+    buildSyncNowCommand,
+    computeCustomCommand,
+  } = window.TimeUtils;
+
+  const { renderEpdCanvas } = window.EpdRenderer;
+
+  const el = {
+    statusPill:       document.getElementById("statusPill"),
+    statusText:       document.getElementById("statusText"),
+    connectBtn:       document.getElementById("connectBtn"),
+    previewToggleBtn: document.getElementById("previewToggleBtn"),
+    unlockWrap:       document.getElementById("unlockWrap"),
+    manualUnlockBtn:  document.getElementById("manualUnlockBtn"),
+    refreshBar:       document.getElementById("refreshProgressBar"),
+    previewBanner:    document.getElementById("previewBanner"),
+    errorBanner:      document.getElementById("errorBanner"),
+
+    epdSlot:           document.getElementById("epdSlot"),
+    epdBezel:          document.getElementById("epdBezel"),
+    epdLightbox:       document.getElementById("epdLightbox"),
+    epdLightboxClose:  document.getElementById("epdLightboxClose"),
+    epdScreen:         document.getElementById("epdScreen"),
+    epdCanvas:         document.getElementById("epdCanvas"),
+    epdRefreshOverlay: document.getElementById("epdRefreshOverlay"),
+    epdRefreshSub:     document.getElementById("epdRefreshSub"),
+
+    alarmStateText:   document.getElementById("alarmStateText"),
+    alarmSubText:     document.getElementById("alarmSubText"),
+    alarmToggle:      document.getElementById("alarmToggle"),
+    alarmTimeInput:   document.getElementById("alarmTimeInput"),
+    saveAlarmBtn:     document.getElementById("saveAlarmBtn"),
+    refreshAlarmBtn:  document.getElementById("refreshAlarmBtn"),
+    liveTimeText:     document.getElementById("liveTimeText"),
+    liveDateText:     document.getElementById("liveDateText"),
+    tzPill:           document.getElementById("tzPill"),
+    alarmLoopsInput:  document.getElementById("alarmLoopsInput"),
+    alarmSongSelect:  document.getElementById("alarmSongSelect"),
+    alarmVolumeInput: document.getElementById("alarmVolumeInput"),
+    alarmVolumeVal:   document.getElementById("alarmVolumeVal"),
+    previewAlarmBtn:  document.getElementById("previewAlarmBtn"),
+    syncNowBtn:       document.getElementById("syncNowBtn"),
+
+    customDtInput:    document.getElementById("customDtInput"),
+    autoDstCheckbox:  document.getElementById("autoDstCheckbox"),
+    customDstWarning: document.getElementById("customDstWarning"),
+    customCmdPreview: document.getElementById("customCmdPreview"),
+    sendCustomDtBtn:  document.getElementById("sendCustomDtBtn"),
+
+    bdayMsgInput:     document.getElementById("bdayMsgInput"),
+    bdayDateInput:    document.getElementById("bdayDateInput"),
+    refreshBdayBtn:   document.getElementById("refreshBdayBtn"),
+    previewBdayBtn:   document.getElementById("previewBdayBtn"),
+    saveBdayBtn:      document.getElementById("saveBdayBtn"),
+
+    msgCharCounter:   document.getElementById("msgCharCounter"),
+
+    rawCmdInput:      document.getElementById("rawCmdInput"),
+    sendRawBtn:       document.getElementById("sendRawBtn"),
+    serialLog:        document.getElementById("serialLog"),
+    copyLogBtn:       document.getElementById("copyLogBtn"),
+    clearLogBtn:      document.getElementById("clearLogBtn"),
+  };
+
+  const toastStack = (() => {
+    const existing = document.getElementById("toastStack");
+    if (existing) return existing;
+    const stack = document.createElement("div");
+    stack.id = "toastStack";
+    stack.className = "toast-stack";
+    stack.setAttribute("aria-live", "polite");
+    document.body.appendChild(stack);
+    return stack;
+  })();
+
+  const state = {
+    serialSupported: ("serial" in navigator),
+    connected: false,
+    previewMode: false,
+    refreshing: false,
+    lightboxOpen: false,
+    port: null,
+    reader: null,
+    writer: null,
+    readLoopPromise: null,
+    rxBuffer: "",
+    refreshTimer: null,
+    cmdQueue: [],
+    cmdQueueTimer: null,
+    pendingAlarmSave: null,
+
+    alarmEnabled: true,
+    alarmTime: "05:00",
+    alarmLoops: 3,
+    alarmVolume: 70,
+    alarmSong: 0,
+    songs: [{ index: 0, name: "Mardy Bum" }],
+    nextRtcSt: "",
+    syncedDisplayDate: null,
+    birthday: "1992-03-02",
+    birthdayMsg: "Happy Birthday, Jamie! <3 Tom",
+    tempF: null,
+    battPct: null,
+    charging: false,
+    displayMode: "BWR", // "BWR" (3-color, slow) or "BW" (4-gray, fast)
+    previewBirthday: false,
+
+    quote: {
+      first: "",
+      highlight: "Waiting for quote…",
+      last: "",
+      title: "Quote Clock",
+      author: "400x300 E-Ink",
+    },
+  };
+
+  function showToast(msg, kind = "") {
+    const node = document.createElement("div");
+    node.className = "toast" + (kind ? ` ${kind}` : "");
+    node.textContent = msg;
+    toastStack.appendChild(node);
+    requestAnimationFrame(() => node.classList.add("visible"));
+
+    setTimeout(() => {
+      node.classList.remove("visible");
+      setTimeout(() => node.remove(), 220);
+    }, 3600);
+  }
+
+  function clearCommandQueue() {
+    clearTimeout(state.cmdQueueTimer);
+    state.cmdQueueTimer = null;
+    state.cmdQueue = [];
+    state.pendingAlarmSave = null;
+  }
+
+  function pumpCommandQueue() {
+    if (state.cmdQueueTimer || state.cmdQueue.length === 0) return;
+    if (!state.connected && !state.previewMode) {
+      state.cmdQueue = [];
+      return;
+    }
+
+    const { cmd, delayMs } = state.cmdQueue.shift();
+    serial.sendCommand(cmd);
+
+    if (state.cmdQueue.length > 0) {
+      state.cmdQueueTimer = setTimeout(() => {
+        state.cmdQueueTimer = null;
+        pumpCommandQueue();
+      }, delayMs);
+    }
+  }
+
+  function queueCommands(cmds, delayMs = 120) {
+    const list = Array.isArray(cmds) ? cmds : [cmds];
+    for (const cmd of list) {
+      state.cmdQueue.push({ cmd, delayMs });
+    }
+    pumpCommandQueue();
+  }
+
+  function setError(msg) {
+    el.errorBanner.textContent = msg || "";
+    el.errorBanner.classList.toggle("visible", !!msg);
+  }
+
+  function appendLog(prefix, text, cls = "") {
+    const line = document.createElement("div");
+    line.className = `log-line ${cls}`.trim();
+    line.textContent = `[${timeNowStamp()}] ${prefix} ${text}`;
+    el.serialLog.appendChild(line);
+    el.serialLog.scrollTop = el.serialLog.scrollHeight;
+  }
+
+  function updateMsgCounter() {
+    const len = el.bdayMsgInput.value.length;
+    el.msgCharCounter.textContent = `${len}/96`;
+    el.msgCharCounter.classList.toggle("near-limit", len >= 85);
+  }
+
+  function updateVolumeLabel() {
+    const val = parseInt(el.alarmVolumeInput.value, 10);
+    const displayVal = Number.isNaN(val) ? state.alarmVolume : val;
+    el.alarmVolumeVal.textContent = `${displayVal}%`;
+  }
+
+  function populateSongOptions() {
+    const currentValue = String(state.alarmSong);
+    el.alarmSongSelect.innerHTML = "";
+    for (const s of state.songs) {
+      const opt = document.createElement("option");
+      opt.value = String(s.index);
+      opt.textContent = s.name;
+      el.alarmSongSelect.appendChild(opt);
+    }
+    if (!state.songs.some((s) => String(s.index) === currentValue)) {
+      const fallback = document.createElement("option");
+      fallback.value = currentValue;
+      fallback.textContent = `Track ${currentValue}`;
+      el.alarmSongSelect.appendChild(fallback);
+    }
+    el.alarmSongSelect.value = currentValue;
+  }
+
+  function openEpdLightbox() {
+    if (state.lightboxOpen) return;
+    state.lightboxOpen = true;
+    el.epdLightbox.appendChild(el.epdBezel);
+    el.epdLightbox.classList.add("open");
+    el.epdLightbox.setAttribute("aria-hidden", "false");
+    el.epdBezel.setAttribute("aria-label", "Expanded e-ink display");
+    el.epdBezel.removeAttribute("title");
+    el.epdLightboxClose.focus();
+  }
+
+  function closeEpdLightbox() {
+    if (!state.lightboxOpen) return;
+    state.lightboxOpen = false;
+    el.epdSlot.appendChild(el.epdBezel);
+    el.epdLightbox.classList.remove("open");
+    el.epdLightbox.setAttribute("aria-hidden", "true");
+    el.epdBezel.setAttribute("aria-label", "Expand simulated e-ink display");
+    el.epdBezel.setAttribute("title", "Click to expand");
+    el.epdBezel.focus();
+  }
+
+  function refreshEpdCanvas() {
+    const disp = state.syncedDisplayDate || new Date();
+    const headerLeft = `Today is ${WEEKDAYS[disp.getDay()]}, ${MONTHS[disp.getMonth()]} ${ordinal(disp.getDate())}, ${disp.getFullYear()}`;
+    const formatted = format12Hour(state.alarmTime);
+    const alarmStr = state.alarmEnabled ? `Alarm ON · ${formatted}` : `Alarm OFF · ${formatted}`;
+
+    const [, bdayM, bdayD] = (state.birthday || "").split("-").map(Number);
+    const isActualBirthday =
+      bdayM > 0 &&
+      bdayD > 0 &&
+      disp.getMonth() + 1 === bdayM &&
+      disp.getDate() === bdayD;
+
+    const activeBdayMsg = state.previewBirthday
+      ? (el.bdayMsgInput ? el.bdayMsgInput.value.trim() : state.birthdayMsg)
+      : (isActualBirthday ? state.birthdayMsg : "");
+
+    renderEpdCanvas(el.epdCanvas, {
+      first: state.quote.first,
+      timeCase: state.quote.highlight,
+      last: state.quote.last,
+      title: state.quote.title,
+      author: state.quote.author,
+      headerLeft,
+      tempF: state.tempF,
+      battPct: state.battPct,
+      charging: Boolean(state.charging),
+      alarmStr,
+      alarmOn: state.alarmEnabled,
+      displayMode: state.displayMode,
+      birthdayMsg: activeBdayMsg,
+    });
+  }
+
+  function updateControlsState() {
+    const active = Boolean(state.connected || state.previewMode);
+    const formatted = format12Hour(state.alarmTime);
+
+    document.querySelectorAll("[data-requires-conn]").forEach((node) => {
+      node.disabled = !active || state.refreshing;
+    });
+
+    el.statusPill.className = "status-pill" + (
+      state.refreshing ? " refreshing"
+      : state.connected ? " connected"
+      : state.previewMode ? " preview"
+      : ""
+    );
+    el.statusText.textContent = state.refreshing
+      ? "Refreshing…"
+      : state.connected
+      ? "Connected"
+      : state.previewMode
+      ? "Preview Mode"
+      : "Disconnected";
+
+    el.connectBtn.textContent = state.connected ? "Disconnect" : "Connect Clock";
+    el.previewToggleBtn.textContent = state.previewMode ? "Exit Preview Mode" : "Try Preview Mode";
+    el.previewToggleBtn.disabled = Boolean(state.connected);
+    el.previewToggleBtn.title = state.connected
+      ? "Disconnect from the clock before entering Preview Mode"
+      : "";
+    el.previewBanner.classList.toggle("visible", state.previewMode);
+    el.epdScreen.classList.toggle("disconnected", !active);
+    el.epdRefreshOverlay.classList.toggle("visible", state.refreshing);
+    el.refreshBar.classList.toggle("visible", state.refreshing);
+    el.unlockWrap.style.display = state.refreshing ? "inline" : "none";
+
+    el.alarmToggle.checked = Boolean(state.alarmEnabled);
+    el.alarmStateText.textContent = state.alarmEnabled
+      ? `ON · ${formatted}`
+      : `OFF · ${formatted}`;
+    if (state.alarmEnabled) {
+      el.alarmSubText.textContent = state.nextRtcSt
+        ? `Next RTC trigger: ${state.nextRtcSt} ST`
+        : (active ? "Daily local alarm enabled" : "Connect clock to read live status");
+    } else {
+      el.alarmSubText.textContent = active
+        ? "Alarm paused (time preserved)"
+        : "Connect clock to read live status";
+    }
+
+    el.alarmVolumeInput.value = String(state.alarmVolume);
+    updateVolumeLabel();
+    populateSongOptions();
+
+    refreshEpdCanvas();
+  }
+
+  function updateLiveClock() {
+    const now = new Date();
+    el.liveTimeText.textContent = now.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" });
+    el.liveDateText.textContent = `${WEEKDAYS[now.getDay()]}, ${MONTHS[now.getMonth()]} ${ordinal(now.getDate())}, ${now.getFullYear()}`;
+    const tz = getShortTzName(now);
+    el.tzPill.textContent = isLocalDstActive(now) ? `${tz} · Daylight Saving — auto-adjusts` : `${tz} · Standard Time`;
+    refreshEpdCanvas();
+  }
+
+  function enterRefreshingState(durationFallbackMs = 28000, subText = "15–20 seconds.") {
+    state.refreshing = true;
+    el.epdRefreshSub.textContent = subText;
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = setTimeout(() => {
+      if (state.refreshing) {
+        state.refreshing = false;
+        appendLog("SYS", "Fallback auto-unlock triggered after refresh timeout.", "log-sys");
+        updateControlsState();
+      }
+    }, durationFallbackMs);
+    updateControlsState();
+  }
+
+  function exitRefreshingState() {
+    if (!state.refreshing) return;
+    state.refreshing = false;
+    clearTimeout(state.refreshTimer);
+    updateControlsState();
+  }
+
+  function flushAlarmSaveToasts() {
+    const batch = state.pendingAlarmSave;
+    if (!batch) return;
+    clearTimeout(batch.flushTimer);
+    state.pendingAlarmSave = null;
+
+    const toasts = [];
+    if (batch.changed.time) {
+      toasts.push(`Alarm time saved: ${format12Hour(batch.target.time)}`);
+    }
+    if (batch.changed.volume) {
+      toasts.push(`Alarm volume saved: ${batch.target.volume}%`);
+    }
+    if (batch.changed.song) {
+      const songObj = state.songs.find((s) => s.index === batch.target.song);
+      const songName = songObj ? songObj.name : `Track ${batch.target.song}`;
+      toasts.push(`Alarm song saved: ${songName}`);
+    }
+    if (batch.changed.loops) {
+      toasts.push(`Alarm loops saved: ${batch.target.loops}`);
+    }
+    if (batch.changed.enabled) {
+      toasts.push(batch.target.enabled ? "Alarm turned ON" : "Alarm turned OFF");
+    }
+
+    if (toasts.length === 0) {
+      showToast("No alarm changes to save", "");
+      return;
+    }
+
+    toasts.forEach((msg, idx) => {
+      setTimeout(() => showToast(msg, "success"), idx * 70);
+    });
+  }
+
+  function onAlarmSaveAck(key, value) {
+    const batch = state.pendingAlarmSave;
+    if (!batch) return;
+    batch.acked.add(key);
+    if (key === "song" && value && typeof value === "object") {
+      batch.target.song = value.index;
+    }
+    if (batch.acked.size >= batch.expectedKeys.size) {
+      flushAlarmSaveToasts();
+    }
+  }
+
+  const serial = window.createSerialProtocol({
+    state,
+    el,
+    appendLog,
+    setError,
+    showToast,
+    onAlarmSaveAck,
+    updateControlsState,
+    updateLiveClock,
+    updateMsgCounter,
+    updateVolumeLabel,
+    populateSongOptions,
+    enterRefreshingState,
+    exitRefreshingState,
+    refreshEpdCanvas,
+  });
+
+  if (state.serialSupported) {
+    navigator.serial.addEventListener("disconnect", (event) => {
+      if (state.port && event.target === state.port) {
+        clearCommandQueue();
+        appendLog("SYS", "USB device unplugged.", "log-sys");
+        serial.disconnectSerial(false);
+        showToast("Clock unplugged", "error");
+      }
+    });
+  }
+
+  // Lightbox listeners
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.lightboxOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeEpdLightbox();
+    }
+  }, true);
+  el.epdBezel.addEventListener("click", () => {
+    if (!state.lightboxOpen) openEpdLightbox();
+  });
+  el.epdBezel.addEventListener("keydown", (e) => {
+    if (!state.lightboxOpen && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      openEpdLightbox();
+    }
+  });
+  el.epdLightboxClose.addEventListener("click", closeEpdLightbox);
+  el.epdLightbox.addEventListener("click", (e) => {
+    if (e.target === el.epdLightbox) closeEpdLightbox();
+  });
+
+  // Control listeners
+  el.connectBtn.addEventListener("click", () => {
+    clearCommandQueue();
+    return state.connected ? serial.disconnectSerial(true) : serial.connectSerial();
+  });
+
+  el.previewToggleBtn.addEventListener("click", () => {
+    if (state.connected) return;
+    clearCommandQueue();
+    state.previewMode = !state.previewMode; setError(""); exitRefreshingState();
+    if (state.previewMode) {
+      state.displayMode = "BWR"; // Always use red accent in Preview Mode
+      appendLog("SYS", "Preview Mode enabled.", "log-sys");
+      serial.pollLiveState();
+    } else {
+      state.tempF = null; state.battPct = null;
+      appendLog("SYS", "Exited Preview Mode.", "log-sys");
+    }
+    updateControlsState();
+  });
+
+  el.manualUnlockBtn.addEventListener("click", () => {
+    exitRefreshingState();
+    appendLog("SYS", "Controls manually unlocked.", "log-sys");
+  });
+
+  el.refreshAlarmBtn.addEventListener("click", () => {
+    queueCommands(["A?", "L?", "V?", "SL?", "S?"], 120);
+  });
+
+  el.alarmVolumeInput.addEventListener("input", updateVolumeLabel);
+
+  let isPreviewPlaying = false;
+
+  el.previewAlarmBtn.addEventListener("click", () => {
+    if (isPreviewPlaying) {
+      queueCommands("AS");
+      isPreviewPlaying = false;
+      el.previewAlarmBtn.textContent = "Preview";
+    } else {
+      const songVal = parseInt(el.alarmSongSelect.value, 10) || 0;
+      const volVal  = parseInt(el.alarmVolumeInput.value, 10) || 0;
+      queueCommands(`AP ${songVal} ${volVal}`);
+      isPreviewPlaying = true;
+      el.previewAlarmBtn.textContent = "Stop";
+    }
+  });
+
+  el.saveAlarmBtn.addEventListener("click", () => {
+    const timeVal = el.alarmTimeInput.value;
+    const loopsVal = parseInt(el.alarmLoopsInput.value, 10);
+    const volVal = parseInt(el.alarmVolumeInput.value, 10);
+    const songVal = parseInt(el.alarmSongSelect.value, 10);
+    const enabledVal = Boolean(el.alarmToggle.checked);
+
+    if (!/^\d{2}:\d{2}$/.test(timeVal)) {
+      showToast("Pick a valid alarm time", "error");
+      return;
+    }
+    if (Number.isNaN(loopsVal) || loopsVal < 1 || loopsVal > 10) {
+      showToast("Loops must be between 1 and 10", "error");
+      return;
+    }
+    if (Number.isNaN(volVal) || volVal < 0 || volVal > 100) {
+      showToast("Volume must be between 0 and 100", "error");
+      return;
+    }
+    if (Number.isNaN(songVal) || songVal < 0) {
+      showToast("Pick a valid alarm song", "error");
+      return;
+    }
+
+    const changed = {
+      time:    timeVal !== state.alarmTime,
+      loops:   loopsVal !== state.alarmLoops,
+      volume:  volVal !== state.alarmVolume,
+      song:    songVal !== state.alarmSong,
+      enabled: enabledVal !== Boolean(state.alarmEnabled),
+    };
+
+    const cmds = [];
+    const expectedKeys = new Set();
+
+    if (changed.time) {
+      cmds.push(`A${timeVal}`);
+      expectedKeys.add("time");
+    }
+    if (changed.loops) {
+      cmds.push(`L ${loopsVal}`);
+      expectedKeys.add("loops");
+    }
+    if (changed.volume) {
+      cmds.push(`V ${volVal}`);
+      expectedKeys.add("volume");
+    }
+    if (changed.song) {
+      cmds.push(`S ${songVal}`);
+      expectedKeys.add("song");
+    }
+    if (changed.enabled) {
+      cmds.push(enabledVal ? "AON" : "AOFF");
+      expectedKeys.add("enabled");
+    }
+
+    if (cmds.length === 0) {
+      showToast("No alarm changes to save", "");
+      return;
+    }
+
+    queueCommands(cmds, 140);
+    state.pendingAlarmSave = {
+      changed,
+      target: { time: timeVal, loops: loopsVal, volume: volVal, song: songVal, enabled: enabledVal },
+      expectedKeys,
+      acked: new Set(),
+      flushTimer: setTimeout(flushAlarmSaveToasts, cmds.length * 140 + 900),
+    };
+  });
+
+  el.syncNowBtn.addEventListener("click", () => queueCommands(buildSyncNowCommand()));
+
+  el.refreshBdayBtn.addEventListener("click", () => {
+    queueCommands(["B?", "M?"], 100);
+  });
+
+  el.previewBdayBtn.addEventListener("click", () => {
+    state.previewBirthday = !state.previewBirthday;
+    el.previewBdayBtn.textContent = state.previewBirthday ? "Exit Preview" : "Preview";
+    refreshEpdCanvas();
+
+    if (state.connected || state.previewMode) {
+      if (state.previewBirthday) {
+        const msg = el.bdayMsgInput.value.replace(/\r\n|\r|\n/g, " ").trim() || state.birthdayMsg;
+        queueCommands(msg ? `BP ${msg}` : "BP");
+      } else {
+        queueCommands("BP");
+      }
+    }
+  });
+
+  el.saveBdayBtn.addEventListener("click", () => {
+    const dateVal = el.bdayDateInput.value;
+    const msg = el.bdayMsgInput.value.replace(/\r\n|\r|\n/g, " ").trim();
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateVal)) {
+      showToast("Pick a valid birthday date", "error");
+      return;
+    }
+    if (!msg) {
+      showToast("Message cannot be empty", "error");
+      return;
+    }
+    if (msg.includes("|")) {
+      showToast("Message cannot contain '|'", "error");
+      return;
+    }
+
+    queueCommands([`B${dateVal}`, `M ${msg}`], 100);
+  });
+
+  el.bdayDateInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); el.saveBdayBtn.click(); }
+  });
+
+  el.bdayMsgInput.addEventListener("input", () => {
+    const cleaned = el.bdayMsgInput.value.replace(/\r\n|\r|\n/g, " ");
+    if (cleaned !== el.bdayMsgInput.value) {
+      el.bdayMsgInput.value = cleaned;
+    }
+    updateMsgCounter();
+    refreshEpdCanvas();
+  });
+  el.bdayMsgInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      el.saveBdayBtn.click();
+    }
+  });
+
+  function updateCustomPreview() {
+    const { cmd, warning } = computeCustomCommand(el.customDtInput.value, el.autoDstCheckbox.checked);
+    el.customDstWarning.textContent = warning;
+    el.customDstWarning.classList.toggle("visible", Boolean(warning));
+    el.customCmdPreview.textContent = cmd ? `Command preview: ${cmd}` : "Command preview: (pick a date and time)";
+  }
+  el.customDtInput.addEventListener("input", updateCustomPreview);
+  el.autoDstCheckbox.addEventListener("change", updateCustomPreview);
+  el.sendCustomDtBtn.addEventListener("click", () => {
+    const { cmd } = computeCustomCommand(el.customDtInput.value, el.autoDstCheckbox.checked);
+    if (!cmd) { showToast("Choose a valid custom date and time", "error"); return; }
+    queueCommands(cmd);
+  });
+  el.sendRawBtn.addEventListener("click", () => {
+    const cmd = el.rawCmdInput.value.trim();
+    if (cmd) queueCommands(cmd);
+  });
+  el.rawCmdInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); el.sendRawBtn.click(); }
+  });
+
+  el.copyLogBtn.addEventListener("click", async () => {
+    const text = el.serialLog.innerText.trim();
+    if (!text) { showToast("Log is empty"); return; }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      showToast("Log copied to clipboard", "success");
+    } catch {
+      showToast("Could not copy log", "error");
+    }
+  });
+  el.clearLogBtn.addEventListener("click", () => { el.serialLog.textContent = ""; });
+
+  // Init
+  const now = new Date();
+  el.customDtInput.value = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}T${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+  updateCustomPreview();
+  updateMsgCounter();
+  updateVolumeLabel();
+  populateSongOptions();
+  if (!state.serialSupported) {
+    state.previewMode = true;
+    appendLog("SYS", "Web Serial API not detected — started in Preview Mode.", "log-sys");
+    serial.pollLiveState();
+  } else {
+    appendLog("SYS", "Ready. Click Connect Clock to select your RP2040 COM port (115200 baud).", "log-sys");
+  }
+  updateLiveClock();
+  setInterval(updateLiveClock, 1000);
+  updateControlsState();
+})();
+=== END FILE: quote-clock/app.js ===
+
+=== FILE: quote-clock/epd_renderer.js ===
+(() => {
+  "use strict";
+
+  const EPD_COLORS = {
+    white: "#ECEAE2",
+    black: "#1F1C18",
+    red:   "#9E352D",
+    gray:  "#7d7a74",
+  };
+
+  function fontFindGlyph(cp) {
+    return window.FONT_CREEP2.GLYPHS[cp] || window.FONT_CREEP2.GLYPHS[0x20];
+  }
+
+  function drawGlyphScaled(ctx, x, yTop, cp, scale, color) {
+    const [offset, width, height, xOffset, ascent, xAdvance] = fontFindGlyph(cp);
+    const stride = Math.ceil(width / 8);
+    const baselineY = yTop + window.FONT_CREEP2.ASCENT * scale;
+    const bitmaps = window.FONT_CREEP2.BITMAPS;
+
+    ctx.fillStyle = color;
+    for (let row = 0; row < height; row++) {
+      const rowIdx = offset + row * stride;
+      for (let col = 0; col < width; col++) {
+        if (bitmaps[rowIdx + (col >> 3)] & (0x80 >> (col & 7))) {
+          const px = x + (xOffset + col) * scale;
+          const py = baselineY - (ascent - row) * scale;
+          ctx.fillRect(px, py, scale, scale);
+        }
+      }
+    }
+    return xAdvance * scale;
+  }
+
+  function drawTextScaled(ctx, x, y, text, scale, color) {
+    let cx = x, cy = y;
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (cp === 10) { // '\n'
+        cx = x;
+        cy += window.FONT_CREEP2.LINE_HEIGHT * scale;
+        continue;
+      }
+      cx += drawGlyphScaled(ctx, cx, cy, cp, scale, color);
+    }
+  }
+
+  function measureTextPx(text, scale = 1) {
+    let w = 0;
+    for (const ch of text) {
+      w += fontFindGlyph(ch.codePointAt(0))[5] * scale;
+    }
+    return w;
+  }
+
+  function epdQuoteFits(text, maxW, maxLines, measureFn) {
+    let cx = 0;
+    let line = 0;
+    let idx = 0;
+    const spW = measureFn(" ");
+
+    while (idx < text.length) {
+      let wordEnd = idx;
+      while (wordEnd < text.length && text[wordEnd] !== " " && text[wordEnd] !== "\n") {
+        wordEnd++;
+      }
+      const wordW = measureFn(text.slice(idx, wordEnd));
+
+      if (cx > 0 && cx + wordW > maxW) {
+        cx = 0;
+        line++;
+        if (line >= maxLines) return false;
+      }
+
+      cx += wordW;
+      idx = wordEnd;
+
+      if (text[idx] === " ") {
+        if (cx + spW <= maxW) cx += spW;
+        idx++;
+      } else if (text[idx] === "\n") {
+        cx = 0;
+        line++;
+        idx++;
+        if (line >= maxLines && idx < text.length) return false;
+      }
+    }
+    return true;
+  }
+
+  function epdDropFirstWord(s) {
+    let i = 0;
+    while (i < s.length && (s[i] === " " || s[i] === "\n")) i++;
+    while (i < s.length && s[i] !== " " && s[i] !== "\n") i++;
+    while (i < s.length && (s[i] === " " || s[i] === "\n")) i++;
+    return s.slice(i);
+  }
+
+  function epdDropLastWord(s) {
+    let len = s.length;
+    while (len > 0 && (s[len - 1] === " " || s[len - 1] === "\n")) len--;
+    while (len > 0 && s[len - 1] !== " " && s[len - 1] !== "\n") len--;
+    while (len > 0 && (s[len - 1] === " " || s[len - 1] === "\n")) len--;
+    return s.slice(0, len);
+  }
+
+  function formatQuoteForEpd(first, timeCase, last, maxW, maxLines, measureFn) {
+    let fStr = first || "";
+    const highlight = timeCase || "";
+    let lStr = last || "";
+    let trimFront = false;
+    let trimBack = false;
+
+    while (true) {
+      const before = `"${trimFront ? "..." : ""}${fStr}`;
+      const after = `${lStr}${trimBack ? "..." : ""}"`;
+      const full = before + highlight + after;
+
+      if (epdQuoteFits(full, maxW, maxLines, measureFn)) {
+        return { before, highlight, after };
+      }
+
+      if (fStr.length === 0 && lStr.length === 0) {
+        return { before, highlight, after };
+      }
+
+      if (fStr.length >= lStr.length && fStr.length > 0) {
+        fStr = epdDropFirstWord(fStr);
+        trimFront = true;
+      } else if (lStr.length > 0) {
+        lStr = epdDropLastWord(lStr);
+        trimBack = true;
+      }
+    }
+  }
+
+  function drawBatteryIcon(ctx, x, y, pct, charging = false, accentColor = EPD_COLORS.red) {
+    const clamped = pct != null ? Math.max(0, Math.min(100, pct)) : 0;
+    let level = 0;
+    if (clamped >= 88) level = 4;
+    else if (clamped >= 63) level = 3;
+    else if (clamped >= 38) level = 2;
+    else if (clamped >= 13) level = 1;
+
+    const tile = window.BATTERY_TILES[level + (charging ? 5 : 0)];
+    for (let row = 0; row < window.BATTERY_TILE_H; row++) {
+      const line = tile[row];
+      for (let col = 0; col < window.BATTERY_TILE_W; col++) {
+        const px = line[col];
+        if (px === "0") continue; // leave paper white
+        ctx.fillStyle = px === "2" ? accentColor : EPD_COLORS.black;
+        ctx.fillRect(x + col, y + row, 1, 1);
+      }
+    }
+  }
+
+  function renderEpdCanvas(canvas, { first, timeCase, last, title, 
+                                    author, headerLeft, tempF, battPct, 
+                                    charging, alarmStr, alarmOn, 
+                                    displayMode = "BWR", birthdayMsg = "" }) {
+    if (!canvas || !window.FONT_CREEP2 || !window.BATTERY_TILES) return;
+    const ctx = canvas.getContext("2d");
+    const accent = (displayMode === "BW") ? EPD_COLORS.gray : EPD_COLORS.red;
+
+    // Clear to e-ink paper white
+    ctx.fillStyle = EPD_COLORS.white;
+    ctx.fillRect(0, 0, 400, 300);
+
+    // Header left: full date, no time (y = 40, scale = 1)
+    drawTextScaled(ctx, 30, 40, headerLeft, 1, EPD_COLORS.black);
+
+    // Header right: temp + battery icon + pct, right-aligned to x = 370
+    let rx = 370;
+    if (battPct != null) {
+      const pctNum = `${Math.round(battPct)}`;
+      const pctUnit = "%";
+      const numW = measureTextPx(pctNum, 1);
+      const unitW = measureTextPx(pctUnit, 1);
+      rx -= numW + unitW;
+      const pctColor = battPct <= 20 ? accent : EPD_COLORS.black;
+      drawTextScaled(ctx, rx, 40, pctNum, 1, pctColor);
+      drawTextScaled(ctx, rx + numW, 40, pctUnit, 1, EPD_COLORS.black);
+
+      rx -= 4 + window.BATTERY_TILE_W;
+      drawBatteryIcon(ctx, rx, 40, battPct, Boolean(charging), accent);
+
+      rx -= 8;
+    }
+    if (tempF != null) {
+      const tempNum = `${Math.round(tempF)}`;
+      const tempUnit = "°F";
+      const numW = measureTextPx(tempNum, 1);
+      const unitW = measureTextPx(tempUnit, 1);
+      rx -= numW + unitW;
+      drawTextScaled(ctx, rx, 40, tempNum, 1, accent);
+      drawTextScaled(ctx, rx + numW, 40, tempUnit, 1, EPD_COLORS.black);
+    }
+
+    // Draw Birthday Message if applicable
+    if (birthdayMsg) {
+      const bdayY = 40 + (window.FONT_CREEP2.LINE_HEIGHT || 16);
+      drawTextScaled(ctx, 30, bdayY, birthdayMsg, 1, accent);
+    }
+
+    // Quote (x = 30, y = 80, max_w = 340, max_lines = 7, scale = 2)
+    const q = formatQuoteForEpd(first, timeCase, last, 340, 7, (s) => measureTextPx(s, 2));
+    const full = q.before + q.highlight + q.after;
+    const accentStart = q.before.length;
+    const accentEnd = accentStart + q.highlight.length;
+
+    let cx = 30, cy = 80, line = 0, idx = 0;
+    const spW = fontFindGlyph(0x20)[5] * 2;
+
+    while (idx < full.length && line < 7) {
+      let wordEnd = idx;
+      while (wordEnd < full.length && full[wordEnd] !== " " && full[wordEnd] !== "\n") {
+        wordEnd++;
+      }
+      const wordW = measureTextPx(full.slice(idx, wordEnd), 2);
+      if (cx > 30 && cx + wordW > 370) {
+        cx = 30;
+        cy += window.FONT_CREEP2.LINE_HEIGHT * 2;
+        line++;
+        if (line >= 7) break;
+      }
+
+      while (idx < wordEnd) {
+        const color = (idx >= accentStart && idx < accentEnd) ? accent : EPD_COLORS.black;
+        const cp = full.codePointAt(idx);
+        cx += drawGlyphScaled(ctx, cx, cy, cp, 2, color);
+        idx += cp > 0xFFFF ? 2 : 1;
+      }
+
+      if (full[idx] === " ") {
+        if (cx + spW <= 370) cx += spW;
+        idx++;
+      } else if (full[idx] === "\n") {
+        cx = 30;
+        cy += window.FONT_CREEP2.LINE_HEIGHT * 2;
+        line++;
+        idx++;
+      }
+    }
+
+    // Footer (title y = 255, author y = 270)
+    drawTextScaled(ctx, 30, 255, title, 1, EPD_COLORS.black);
+    drawTextScaled(ctx, 30, 270, author, 1, EPD_COLORS.black);
+    const alarmW = measureTextPx(alarmStr, 1);
+    drawTextScaled(ctx, 370 - alarmW, 270, alarmStr, 1, alarmOn ? accent : EPD_COLORS.black);
+  }
+
+  window.EpdRenderer = {
+    EPD_COLORS,
+    renderEpdCanvas,
+  };
+})();
+=== END FILE: quote-clock/epd_renderer.js ===
+
+=== FILE: quote-clock/index.html ===
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Quote Clock — Web Companion Interface</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="font_creep2.js" defer></script>
+  <script src="battery_icon.js" defer></script>
+  <script src="time_utils.js" defer></script>
+  <script src="epd_renderer.js" defer></script>
+  <script src="serial_protocol.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="container">
+    <!-- ================================================================
+         1. Top Row: Header Card + Separate Simulated EPD Card
+         ================================================================ -->
+    <div class="top-row">
+      <!-- Header & Connection Card -->
+      <section class="card header-card">
+        <div class="header-top">
+          <div class="brand">
+            <h1>Quote Clock</h1>
+            <p class="subtitle">Web Companion Interface</p>
+          </div>
+          <div id="statusPill" class="status-pill" aria-live="polite">
+            <span class="status-dot"></span>
+            <span id="statusText">Disconnected</span>
+          </div>
+        </div>
+
+        <hr class="brass-rule">
+
+        <div class="connect-actions">
+          <button id="connectBtn" class="toolbar-btn btn-primary" type="button">Connect Clock</button>
+          <button id="previewToggleBtn" class="toolbar-btn btn-subtle" type="button">Try Preview Mode</button>
+          <span id="unlockWrap" style="display:none;">
+            <button id="manualUnlockBtn" class="link-btn" type="button">Unlock controls</button>
+          </span>
+        </div>
+
+        <p class="hint-line">
+          If device does not show up, tap snooze after plugging in USB.
+        </p>
+
+        <div id="refreshProgressBar" class="refresh-progress-bar" aria-hidden="true">
+          <div class="refresh-progress-fill"></div>
+        </div>
+
+        <div class="banner-slot">
+          <div id="previewBanner" class="banner info" role="status">
+            <strong>Preview Mode</strong> — Simulation of connected clock including serial log.
+          </div>
+          <div id="errorBanner" class="banner error" role="alert"></div>
+        </div>
+      </section>
+
+      <!-- Separate Simulated EPD Card -->
+      <section class="card epd-card" aria-label="Simulated e-ink display">
+        <div id="epdSlot" class="epd-slot">
+          <div id="epdBezel" class="epd-bezel" role="button" tabindex="0" aria-label="Expand simulated e-ink display" title="Click to expand">
+            <div id="epdScreen" class="epd-screen disconnected">
+              <div class="epd-disconnected-overlay">No Device Connected...</div>
+
+              <canvas id="epdCanvas" width="400" height="300" style="width:100%; height:100%; image-rendering:pixelated; display:block;"></canvas>
+
+              <div id="epdRefreshOverlay" class="epd-refresh-overlay" aria-live="polite">
+                <p class="epd-refresh-title">Updating e-ink display&hellip;</p>
+                <p id="epdRefreshSub" class="epd-refresh-sub">15&ndash;20 seconds.</p>
+              </div>
+            </div>
+            <span class="epd-zoom-cue" aria-hidden="true">Click to expand</span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ================================================================
+         2. Main Controls Grid (3 cols >1040px, 2 cols 721–1040px, 1 col ≤720px)
+         ================================================================ -->
+    <div class="grid-controls">
+
+      <!-- Card A: Time & Date Sync -->
+      <section class="card" aria-labelledby="syncHeading">
+        <div class="card-title-row">
+          <h2 id="syncHeading">Time &amp; Date</h2>
+        </div>
+
+        <div class="live-clock-box">
+          <div id="liveTimeText" class="live-time">--:--:-- --</div>
+          <div id="liveDateText" class="live-date">Reading computer clock&hellip;</div>
+          <div id="tzPill" class="tz-pill">Local Time</div>
+        </div>
+
+        <div class="card-footer-action">
+          <p class="note-text" style="margin: 0 0 10px;">
+            US Daylight Saving Time is handled automatically.
+          </p>
+          <button id="syncNowBtn" class="btn-primary btn-lg" type="button" style="width:100%;" data-requires-conn>
+            Sync Time &amp; Date
+          </button>
+        </div>
+      </section>
+
+      <!-- Card B: Daily Alarm -->
+      <section class="card" aria-labelledby="alarmHeading">
+        <div class="card-title-row">
+          <h2 id="alarmHeading">Daily Alarm</h2>
+          <button id="refreshAlarmBtn" class="btn-subtle" type="button" data-requires-conn title="Query current alarm state (A?, L?, V?, SL?, S?)">
+            Refresh Status
+          </button>
+        </div>
+
+        <div class="alarm-readout">
+          <div>
+            <div id="alarmStateText" class="alarm-state-text">ON &middot; 5:00 AM</div>
+            <div id="alarmSubText" class="alarm-sub-text">Connect clock to read live status</div>
+          </div>
+          <label class="switch" title="Turn daily alarm on or off">
+            <input id="alarmToggle" type="checkbox" checked data-requires-conn>
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="alarm-form-rows">
+          <!-- Row 1: Time & Volume (50-50 split, aligned labels) -->
+          <div class="alarm-row-1">
+            <div class="alarm-field">
+              <label class="field-label" for="alarmTimeInput">Time</label>
+              <input id="alarmTimeInput" type="time" value="05:00" data-requires-conn>
+            </div>
+            <div class="alarm-field">
+              <label class="field-label" for="alarmVolumeInput">
+                Volume (<span id="alarmVolumeVal" class="char-counter-inline">70%</span>)
+              </label>
+              <input id="alarmVolumeInput" type="range" min="0" max="100" step="5" value="70" data-requires-conn aria-label="Alarm volume">
+            </div>
+          </div>
+
+          <!-- Row 2: Song (wide) & Loops (fixed current width) -->
+          <div class="alarm-row-2">
+            <div class="alarm-field">
+              <label class="field-label" for="alarmSongSelect">Song</label>
+              <select id="alarmSongSelect" data-requires-conn aria-label="Alarm song">
+                <option value="0">Mardy Bum</option>
+              </select>
+            </div>
+            <div class="alarm-field alarm-loops-col">
+              <label class="field-label" for="alarmLoopsInput">Loops</label>
+              <input id="alarmLoopsInput" type="number" min="1" max="10" step="1" value="3" data-requires-conn aria-label="Alarm loops (1 to 10)">
+            </div>
+          </div>
+        </div>
+
+        <!-- Row 3: Save button on its own bottom row -->
+        <div class="card-footer-action alarm-action-row">
+          <button id="previewAlarmBtn" class="btn-secondary" type="button" data-requires-conn>Preview</button>
+          <button id="saveAlarmBtn" class="btn-primary" type="button" data-requires-conn>Save</button>
+        </div>
+
+      </section>
+
+      <!-- Card C: Birthday Date & Message -->
+      <section class="card" aria-labelledby="birthdayHeading">
+        <div class="card-title-row">
+          <h2 id="birthdayHeading">Birthday</h2>
+          <button id="refreshBdayBtn" class="btn-subtle" type="button" data-requires-conn title="Query stored birthday &amp; message (B?, M?)">
+            Refresh Status
+          </button>
+        </div>
+
+        <label class="field-label" for="bdayMsgInput">
+          Message (<span id="msgCharCounter" class="char-counter-inline">29/96</span>)
+        </label>
+        <textarea id="bdayMsgInput" rows="2" maxlength="96" data-requires-conn aria-label="Birthday message">Happy Birthday, Jamie! &lt;3 Tom</textarea>
+
+        <div class="bday-date-section">
+          <label class="field-label" for="bdayDateInput">Date</label>
+          <input id="bdayDateInput" type="date" value="1992-03-02" data-requires-conn aria-label="Birthday year, month, and day">
+        </div>
+
+        <div class="card-footer-action alarm-action-row">
+          <button id="previewBdayBtn" class="btn-secondary" type="button" data-requires-conn>Preview</button>
+          <button id="saveBdayBtn" class="btn-primary" type="button" data-requires-conn>Save</button>
+        </div>
+        
+      </section>
+
+    </div>
+
+    <!-- ================================================================
+         3. Collapsible Advanced & Troubleshooting Drawer
+         ================================================================ -->
+    <details class="advanced-card">
+      <summary>Advanced &amp; Troubleshooting</summary>
+      <div class="advanced-body">
+        <div class="adv-section">
+          <h3>Set Custom Date &amp; Time</h3>
+          <div class="form-row">
+            <input id="customDtInput" type="datetime-local" step="1" data-requires-conn>
+            <button id="sendCustomDtBtn" class="btn-secondary" type="button" data-requires-conn>Send Custom Time</button>
+          </div>
+          <label class="checkbox-row">
+            <input id="autoDstCheckbox" type="checkbox" checked>
+            <span>Auto-convert to Standard Time (US DST rule) &mdash; uncheck to send raw ST for testing</span>
+          </label>
+          <div id="customDstWarning" class="banner info" style="margin-top:8px;"></div>
+          <div id="customCmdPreview" class="cmd-preview">Command preview: --</div>
+        </div>
+
+        <div class="adv-section">
+          <h3>Raw Serial Command</h3>
+          <div class="form-row">
+            <input id="rawCmdInput" class="mono-input" type="text" placeholder="e.g. A?, L?, V?, SL?, S?, K?, P?, Q?, B?, M?" data-requires-conn>
+            <button id="sendRawBtn" class="btn-secondary" type="button" data-requires-conn>Send</button>
+          </div>
+        </div>
+
+        <div class="adv-section">
+          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:6px; gap:10px;">
+            <h3 style="margin:0;">Live Serial Activity Log</h3>
+            <div class="log-actions">
+              <button id="copyLogBtn" class="btn-subtle" type="button">Copy Log</button>
+              <button id="clearLogBtn" class="btn-subtle" type="button">Clear Log</button>
+            </div>
+          </div>
+          <div id="serialLog" class="serial-log" role="log" aria-live="polite"></div>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <!-- Expandable EPD Lightbox Modal -->
+  <div id="epdLightbox" class="epd-lightbox" role="dialog" aria-modal="true" aria-label="Expanded e-ink display" aria-hidden="true">
+    <button id="epdLightboxClose" class="epd-lightbox-close" type="button" aria-label="Close expanded display">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+        <path d="M4 4l10 10M14 4L4 14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+    </button>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
+=== END FILE: quote-clock/index.html ===
+
+=== FILE: quote-clock/serial_protocol.js ===
+(() => {
+  "use strict";
+
+  const { format12Hour, timeToWords } = window.TimeUtils;
+
+  function normalizeNewlines(text) {
+    return text.replace(/\\\\|\\r\\n|\\n|\\r/g, (match) => {
+      if (match === "\\\\") return "\\";
+      return "\n";
+    });
+  }
+
+  window.createSerialProtocol = function createSerialProtocol({
+    state,
+    el,
+    appendLog,
+    setError,
+    showToast,
+    onAlarmSaveAck,
+    updateControlsState,
+    updateLiveClock,
+    updateMsgCounter,
+    updateVolumeLabel,
+    populateSongOptions,
+    enterRefreshingState,
+    exitRefreshingState,
+    refreshEpdCanvas,
+  }) {
+    function notifyAlarmAck(key, value) {
+      if (typeof onAlarmSaveAck === "function") {
+        onAlarmSaveAck(key, value);
+      }
+    }
+
+    function applyQuotePayload(payload) {
+      const [first = "", highlight = "", last = "", title = "", author = ""] = payload.split("|");
+      state.quote = {
+        first:     normalizeNewlines(first),
+        highlight: normalizeNewlines(highlight),
+        last:      normalizeNewlines(last),
+        title:     title ? title.trim() : state.quote.title,
+        author:    author ? author.trim() : state.quote.author,
+      };
+      refreshEpdCanvas();
+    }
+
+    function handleIncomingLine(rawLine) {
+      const line = rawLine.trim();
+      if (!line) return;
+      appendLog("RX ←", line, line.startsWith("ERR:") ? "log-err" : "log-rx");
+
+      if (line.includes("USB active:")) { exitRefreshingState(); return; }
+
+      let m = line.match(/^OK:\s*Alarm ON at\s*(\d{2}:\d{2})\s*local(?:\s*\(next DS3231\s*(\d{2}:\d{2})\s*ST\))?/i);
+      if (m) {
+        state.alarmEnabled = true; state.alarmTime = m[1]; state.nextRtcSt = m[2] || "";
+        el.alarmTimeInput.value = m[1]; updateControlsState();
+        notifyAlarmAck("enabled", true);
+        return;
+      }
+      m = line.match(/^OK:\s*Alarm time updated to\s*(\d{2}:\d{2})\s*local/i);
+      if (m) {
+        state.alarmTime = m[1]; state.nextRtcSt = "";
+        el.alarmTimeInput.value = m[1]; updateControlsState();
+        notifyAlarmAck("time", m[1]);
+        return;
+      }
+      m = line.match(/^OK:\s*Alarm set to\s*(\d{2}:\d{2})\s*local(?:\s*\(next DS3231\s*(\d{2}:\d{2})\s*ST\))?/i);
+      if (m) {
+        state.alarmEnabled = true; state.alarmTime = m[1]; state.nextRtcSt = m[2] || "";
+        el.alarmTimeInput.value = m[1]; updateControlsState();
+        notifyAlarmAck("time", m[1]);
+        return;
+      }
+      m = line.match(/^OK:\s*Alarm disabled\s*\(stored\s*(\d{2}:\d{2})\s*kept\)/i);
+      if (m) {
+        state.alarmEnabled = false; state.alarmTime = m[1]; state.nextRtcSt = "";
+        el.alarmTimeInput.value = m[1]; updateControlsState();
+        notifyAlarmAck("enabled", false);
+        return;
+      }
+      m = line.match(/^OK:\s*Alarm OFF\s*\(stored\s*(\d{2}:\d{2})\s*local\)/i);
+      if (m) {
+        state.alarmEnabled = false; state.alarmTime = m[1]; state.nextRtcSt = "";
+        el.alarmTimeInput.value = m[1]; updateControlsState();
+        notifyAlarmAck("enabled", false);
+        return;
+      }
+      m = line.match(/^OK:\s*(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})/);
+      if (m) {
+        state.syncedDisplayDate = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+        updateLiveClock();
+        if (state.previewMode) {
+          enterRefreshingState(3200, "Simulated e-ink refresh (3s)...");
+          setTimeout(() => { if (state.previewMode && state.refreshing) handleIncomingLine("USB active:"); }, 3000);
+        } else if (state.displayMode === "BW") {
+          enterRefreshingState(5000, "2–4 seconds.");
+        } else {
+          enterRefreshingState(28000, "15–20 seconds.");
+        }
+        showToast("Clock synced — display is refreshing", "success"); return;
+      }
+      // B? readout (no toast)
+      m = line.match(/^OK:\s*Birthday\s+(\d{4}-\d{2}-\d{2})$/i);
+      if (m) {
+        state.birthday = m[1];
+        el.bdayDateInput.value = m[1];
+        return;
+      }
+      // B<date> save (shows toast)
+      m = line.match(/^OK:\s*Birthday\s+set\s+to\s+(\d{4}-\d{2}-\d{2})$/i);
+      if (m) {
+        state.birthday = m[1];
+        el.bdayDateInput.value = m[1];
+        showToast(`Birthday saved: ${m[1]}`, "success");
+        return;
+      }
+      // M? readout (no toast)
+      m = line.match(/^OK:\s*BirthdayMsg\s+"(.*)"$/);
+      if (m) {
+        state.birthdayMsg = m[1];
+        el.bdayMsgInput.value = m[1];
+        updateMsgCounter();
+        return;
+      }
+      // M <msg> save
+      m = line.match(/^OK:\s*BirthdayMsg\s+set\s+to\s+(.*)$/);
+      if (m) {
+        state.birthdayMsg = m[1];
+        el.bdayMsgInput.value = m[1];
+        updateMsgCounter();
+        return;
+      }
+      // L? readout
+      m = line.match(/^OK:\s*Loops?\s+(\d+)$/i);
+      if (m) {
+        state.alarmLoops = parseInt(m[1], 10);
+        el.alarmLoopsInput.value = String(state.alarmLoops);
+        return;
+      }
+      // L <n> save
+      m = line.match(/^OK:\s*Loops?\s+set\s+to\s+(\d+)$/i);
+      if (m) {
+        state.alarmLoops = parseInt(m[1], 10);
+        el.alarmLoopsInput.value = String(state.alarmLoops);
+        notifyAlarmAck("loops", state.alarmLoops);
+        return;
+      }
+      // V? readout
+      m = line.match(/^OK:\s*Volume\s+(\d+)$/i);
+      if (m) {
+        state.alarmVolume = parseInt(m[1], 10);
+        el.alarmVolumeInput.value = String(state.alarmVolume);
+        updateVolumeLabel();
+        return;
+      }
+      // V <n> save
+      m = line.match(/^OK:\s*Volume\s+set\s+to\s+(\d+)$/i);
+      if (m) {
+        state.alarmVolume = parseInt(m[1], 10);
+        el.alarmVolumeInput.value = String(state.alarmVolume);
+        updateVolumeLabel();
+        notifyAlarmAck("volume", state.alarmVolume);
+        return;
+      }
+      // SL? readout: OK: Songs 0=Mardy Bum|1=Other Song
+      m = line.match(/^OK:\s*Songs\s+(.+)$/i);
+      if (m) {
+        const entries = m[1].trim().split("|").map((part) => {
+          const eq = part.indexOf("=");
+          if (eq === -1) return null;
+          const idx = parseInt(part.slice(0, eq).trim(), 10);
+          const name = part.slice(eq + 1).trim();
+          return Number.isNaN(idx) ? null : { index: idx, name };
+        }).filter(Boolean);
+        if (entries.length > 0) {
+          state.songs = entries;
+          populateSongOptions();
+        }
+        return;
+      }
+      // S? readout
+      m = line.match(/^OK:\s*Song\s+(\d+)\s+\((.+)\)$/i);
+      if (m) {
+        state.alarmSong = parseInt(m[1], 10);
+        populateSongOptions();
+        el.alarmSongSelect.value = String(state.alarmSong);
+        return;
+      }
+      // S <n> save
+      m = line.match(/^OK:\s*Song\s+set\s+to\s+(\d+)\s+\((.+)\)$/i);
+      if (m) {
+        state.alarmSong = parseInt(m[1], 10);
+        populateSongOptions();
+        el.alarmSongSelect.value = String(state.alarmSong);
+        notifyAlarmAck("song", { index: state.alarmSong, name: m[2] });
+        return;
+      }
+      // D? readout
+      m = line.match(/^OK:\s*Display\s+(BW|BWR)$/i);
+      if (m) {
+        state.displayMode = m[1].toUpperCase();
+        refreshEpdCanvas();
+        return;
+      }
+      m = line.match(/^OK:\s*Temp\s+(-?\d+(?:\.\d+)?)\s*F/i);
+      if (m) { state.tempF = parseFloat(m[1]); updateControlsState(); return; }
+      m = line.match(/^OK:\s*Battery\s+(\d+(?:\.\d+)?)%/i);
+      if (m) { state.battPct = parseFloat(m[1]); updateControlsState(); return; }
+      if (line.startsWith("Q:")) { applyQuotePayload(line.slice(2)); return; }
+      if (line.startsWith("ERR:")) { setError(line); showToast(line, "error"); }
+    }
+
+    function simulateCommand(cmd) {
+      appendLog("TX →", cmd, "log-tx");
+      setError("");
+      setTimeout(() => {
+        if (cmd === "A?") {
+          handleIncomingLine(state.alarmEnabled
+            ? `OK: Alarm ON at ${state.alarmTime} local (next DS3231 ${state.alarmTime} ST)`
+            : `OK: Alarm OFF (stored ${state.alarmTime} local)`);
+        } else if (cmd === "AON") {
+          handleIncomingLine(`OK: Alarm ON at ${state.alarmTime} local (next DS3231 ${state.alarmTime} ST)`);
+        } else if (cmd === "AOFF") {
+          handleIncomingLine(`OK: Alarm disabled (stored ${state.alarmTime} kept)`);  
+        } else if (cmd === "AP" || cmd.startsWith("AP ")) {
+          handleIncomingLine("OK: Playing preview");
+        } else if (cmd === "AS") {
+          handleIncomingLine("OK: Audio stopped");        
+        } else if (cmd === "B?") {
+          handleIncomingLine(`OK: Birthday ${state.birthday}`);
+        } else if (cmd === "BP" || cmd.startsWith("BP ")) {
+          handleIncomingLine(cmd.length > 2 ? "OK: Previewing birthday message" : "OK: Birthday preview cleared"); 
+        } else if (/^B\d{4}-\d{2}-\d{2}$/.test(cmd)) {
+          handleIncomingLine(`OK: Birthday set to ${cmd.slice(1)}`);
+        } else if (cmd === "M?") {
+          handleIncomingLine(`OK: BirthdayMsg "${state.birthdayMsg}"`);
+        } else if (cmd.startsWith("M ")) {
+          handleIncomingLine(`OK: BirthdayMsg set to ${cmd.slice(2)}`);
+        } else if (cmd === "K?") {
+          handleIncomingLine("OK: Temp 70.5 F");
+        } else if (cmd === "P?") {
+          handleIncomingLine("OK: Battery 94%");
+        } else if (/^A\d{2}:\d{2}$/.test(cmd)) {
+          const hhmm = cmd.slice(1);
+          if (!state.alarmEnabled) {
+            handleIncomingLine(`OK: Alarm time updated to ${hhmm} local (alarm remains OFF)`);
+          } else {
+            handleIncomingLine(`OK: Alarm set to ${hhmm} local (next DS3231 ${hhmm} ST)`);
+          }
+        } else if (/^T(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) [1-7]$/.test(cmd)) {
+          handleIncomingLine(`OK: ${cmd.slice(1, 20)} (Preview Mode)`);
+        } else if (cmd === "Q?") {
+          const disp = state.syncedDisplayDate || new Date();
+          const timeWords = timeToWords(disp);
+          handleIncomingLine(
+            `Q:Take your time; it is |${timeWords}|, and the quiet hours belong to the stories we keep.|Sample Literary Preview|Quote Clock`
+          );
+        } else if (cmd === "L?") {
+          handleIncomingLine(`OK: Loops ${state.alarmLoops}`);
+        } else if (/^L ([1-9]|10)$/.test(cmd)) {
+          handleIncomingLine(`OK: Loops set to ${cmd.slice(2)}`);
+        } else if (cmd === "V?") {
+          handleIncomingLine(`OK: Volume ${state.alarmVolume}`);
+        } else if (/^V (\d+)$/.test(cmd)) {
+          const vol = parseInt(cmd.slice(2), 10);
+          if (vol < 0 || vol > 100) {
+            handleIncomingLine("ERR: Expected V <0-100>");
+          } else {
+            handleIncomingLine(`OK: Volume set to ${vol}`);
+          }
+        } else if (cmd === "SL?") {
+          const list = (state.songs && state.songs.length > 0 ? state.songs : [{ index: 0, name: "Mardy Bum" }])
+            .map((s) => `${s.index}=${s.name}`)
+            .join("|");
+          handleIncomingLine(`OK: Songs ${list}`);
+        } else if (cmd === "S?") {
+          const song = (state.songs || []).find((s) => s.index === state.alarmSong) || { index: 0, name: "Mardy Bum" };
+          handleIncomingLine(`OK: Song ${song.index} (${song.name})`);
+        } else if (cmd === "D?") {
+          handleIncomingLine(`OK: Display ${state.displayMode}`);
+        } else if (/^S (\d+)$/.test(cmd)) {
+          const idx = parseInt(cmd.slice(2), 10);
+          const songs = state.songs && state.songs.length > 0 ? state.songs : [{ index: 0, name: "Mardy Bum" }];
+          const song = songs.find((s) => s.index === idx);
+          if (!song) {
+            handleIncomingLine(`ERR: Expected S <0-${songs.length - 1}>`);
+          } else {
+            handleIncomingLine(`OK: Song set to ${song.index} (${song.name})`);
+          }
+        } else {
+          handleIncomingLine(`ERR: Unknown command '${cmd}'`);
+        }
+      }, 120);
+    }
+
+    async function sendCommand(cmd) {
+      const clean = cmd.trim();
+      if (!clean) return;
+      setError("");
+      if (state.previewMode) { simulateCommand(clean); return; }
+      if (!state.connected || !state.writer) { showToast("Connect the clock first", "error"); return; }
+      try {
+        await state.writer.write(new TextEncoder().encode(`${clean}\n`));
+        appendLog("TX →", clean, "log-tx");
+      } catch (err) {
+        const msg = `Serial write failed: ${err.message || err}`;
+        appendLog("ERR", msg, "log-err"); setError(msg);
+      }
+    }
+
+    async function readLoop() {
+      const decoder = new TextDecoder();
+      try {
+        while (state.port && state.port.readable && state.connected) {
+          state.reader = state.port.readable.getReader();
+          try {
+            while (true) {
+              const { value, done } = await state.reader.read();
+              if (done) break;
+              if (value) {
+                state.rxBuffer += decoder.decode(value, { stream: true });
+                const parts = state.rxBuffer.split(/\r\n|\n|\r/);
+                state.rxBuffer = parts.pop() || "";
+                for (const p of parts) handleIncomingLine(p);
+              }
+            }
+          } finally {
+            state.reader.releaseLock(); state.reader = null;
+          }
+        }
+      } catch (err) {
+        if (state.connected) appendLog("SYS", `Read ended: ${err.message || err}`, "log-sys");
+      }
+    }
+
+    function pollLiveState() {
+      ["D?", "A?", "L?", "V?", "SL?", "S?", "Q?", "B?", "M?", "K?", "P?"].forEach((cmd, idx) => {
+        setTimeout(() => {
+          if (state.connected || state.previewMode) sendCommand(cmd);
+        }, 250 + idx * 120);
+      });
+    }
+
+    async function connectSerial() {
+      setError("");
+      if (!state.serialSupported) {
+        state.previewMode = true; updateControlsState(); pollLiveState();
+        showToast("Web Serial unavailable — Preview Mode active", ""); return;
+      }
+      try {
+        const port = await navigator.serial.requestPort();
+        await port.open({ baudRate: 115200 });
+        state.previewMode = false; state.port = port;
+        state.writer = port.writable.getWriter(); state.connected = true; state.rxBuffer = "";
+        appendLog("SYS", "Connected at 115200 baud.", "log-sys");
+        updateControlsState(); showToast("Quote Clock connected", "success");
+        state.readLoopPromise = readLoop();
+        pollLiveState();
+      } catch (err) {
+        if (err && err.name === "NotFoundError") return;
+        const msg = (err && err.name === "NetworkError")
+          ? "Could not open the port — close any active serial interfaces (e.g. PuTTY) and try again."
+          : `Connection failed: ${err.message || err}`;
+        setError(msg); appendLog("ERR", msg, "log-err");
+      }
+    }
+
+    async function disconnectSerial(showMsg = true) {
+      state.connected = false; state.tempF = null; state.battPct = null;
+      exitRefreshingState();
+      try { if (state.reader) await state.reader.cancel(); } catch {}
+      try { if (state.readLoopPromise) await state.readLoopPromise; } catch {}
+      try { if (state.writer) { state.writer.releaseLock(); state.writer = null; } } catch {}
+      try { if (state.port) { await state.port.close(); state.port = null; } } catch {}
+      state.displayMode = "BWR"; // ensure default state restored
+      appendLog("SYS", "Disconnected.", "log-sys");
+      updateControlsState();
+      if (showMsg) showToast("Disconnected");
+    }
+
+    return {
+      sendCommand,
+      pollLiveState,
+      connectSerial,
+      disconnectSerial,
+    };
+  };
+})();
+=== END FILE: quote-clock/serial_protocol.js ===
+
+=== FILE: quote-clock/styles.css ===
+:root {
+  --bg-linen:       #F6F3EC;
+  --bg-card:        #FFFDFA;
+  --bg-subtle:      #EFEAE0;
+  --bg-epd-paper:   #ECEAE2;
+  --border-stone:   #DED8CA;
+  --border-strong:  #CFC7B6;
+
+  --ink-walnut:     #2A241E;
+  --ink-taupe:      #6D6458;
+  --ink-muted:      #8C8275;
+
+  --accent-emerald: #1E4D40;
+  --accent-emerald-hover: #163B31;
+  --accent-emerald-soft:  #E7EFEA;
+
+  --accent-brass:   #A88342;
+  --accent-brass-soft: #F4EDE0;
+
+  --accent-crimson: #9E352D;
+  --accent-crimson-soft: #F9EAE8;
+
+  --font-serif: Georgia, "Palatino Linotype", "Book Antiqua", Palatino, serif;
+  --font-sans:  -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono:  ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  --radius-lg: 14px;
+  --radius-md: 10px;
+  --radius-sm: 7px;
+  --shadow-card: 0 2px 10px rgba(42, 36, 30, 0.045), 0 1px 2px rgba(42, 36, 30, 0.04);
+  --shadow-toast: 0 8px 24px rgba(42, 36, 30, 0.16);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-linen);
+  color: var(--ink-walnut);
+  font-family: var(--font-sans);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.container {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 28px 20px 56px;
+}
+
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-stone);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  padding: 22px 24px;
+  margin-bottom: 18px;
+}
+
+/* ---------- Top Row: Header Card + Separate EPD Card ---------- */
+.top-row {
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 18px;
+  margin-bottom: 18px;
+}
+
+.top-row .card {
+  margin-bottom: 0;
+}
+
+.header-card {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 260px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+}
+
+.epd-card {
+  flex: 0 0 auto;
+  height: 260px;
+  padding: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.header-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.brand h1 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 1.95rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink-walnut);
+  line-height: 1.15;
+}
+
+.brand .subtitle {
+  margin: 4px 0 0;
+  font-size: 0.92rem;
+  color: var(--ink-taupe);
+}
+
+.brass-rule {
+  height: 1px;
+  border: none;
+  background: linear-gradient(90deg, var(--accent-brass) 0%, var(--border-stone) 65%, transparent 100%);
+  margin: 14px 0;
+  opacity: 0.65;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--border-stone);
+  background: var(--bg-subtle);
+  color: var(--ink-taupe);
+  white-space: nowrap;
+  margin-bottom: 1.6rem;
+}
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+  flex-shrink: 0;
+}
+.status-pill.connected {
+  background: var(--accent-emerald-soft);
+  border-color: rgba(30, 77, 64, 0.28);
+  color: var(--accent-emerald);
+}
+.status-pill.connected .status-dot { background: var(--accent-emerald); }
+.status-pill.refreshing, .status-pill.preview {
+  background: var(--accent-brass-soft);
+  border-color: rgba(168, 131, 66, 0.42);
+  color: #7A5C26;
+}
+.status-pill.refreshing .status-dot, .status-pill.preview .status-dot {
+  background: var(--accent-brass);
+}
+.status-pill.refreshing .status-dot { animation: pulse 1.1s ease-in-out infinite; }
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.85); }
+}
+
+.connect-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.hint-line {
+  margin: 10px 0 0;
+  font-size: 0.82rem;
+  color: var(--ink-taupe);
+}
+
+.banner {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  font-size: 0.84rem;
+  line-height: 1.45;
+  border: 1px solid transparent;
+  display: none;
+}
+.banner.visible { display: block; }
+.banner.error {
+  background: var(--accent-crimson-soft);
+  border-color: rgba(158, 53, 45, 0.28);
+  color: var(--accent-crimson);
+}
+.banner.info {
+  background: var(--accent-brass-soft);
+  border-color: rgba(168, 131, 66, 0.35);
+  color: #6B5021;
+}
+
+.banner-slot {
+  position: relative;
+  margin-top: auto;
+  min-height: 40px;
+}
+.banner-slot .banner { margin-top: 0; }
+
+#previewBanner,
+#errorBanner {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+#previewBanner.visible { visibility: visible; opacity: 1; }
+#errorBanner.visible { visibility: visible; opacity: 1; z-index: 2; }
+
+/* ---------- Compact Top-Right E-Ink Preview (4:3) + Lightbox ---------- */
+.epd-slot {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.epd-bezel {
+  position: relative;
+  height: 100%;
+  width: auto;
+  aspect-ratio: 4 / 3;
+  flex-shrink: 0;
+  background: #2C2621;
+  border-radius: 10px;
+  padding: 8px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.08), 0 4px 12px rgba(42, 36, 30, 0.14);
+  cursor: zoom-in;
+  display: flex;
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
+}
+.epd-bezel:hover {
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.12), 0 8px 20px rgba(42, 36, 30, 0.22);
+}
+
+.epd-zoom-cue {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(42, 36, 30, 0.78);
+  color: #FFFDFA;
+  font-family: var(--font-sans);
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  opacity: 0;
+  transform: translateY(3px);
+  pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+.epd-bezel:hover .epd-zoom-cue,
+.epd-bezel:focus-visible .epd-zoom-cue {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.epd-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  background: rgba(28, 24, 20, 0.72);
+  backdrop-filter: blur(4px);
+}
+.epd-lightbox.open { display: flex; }
+.epd-lightbox-close {
+  position: fixed;
+  top: 20px;
+  right: 22px;
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 253, 250, 0.28);
+  background: rgba(42, 36, 30, 0.85);
+  color: #FFFDFA;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+}
+.epd-lightbox-close svg { display: block; }
+.epd-lightbox-close:hover { background: #2A241E; border-color: rgba(255, 253, 250, 0.5); }
+.epd-lightbox .epd-bezel {
+  width: min(760px, 92vw);
+  height: auto;
+  max-height: 86vh;
+  padding: 16px;
+  border-radius: 16px;
+  cursor: default;
+  transform: none;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+}
+.epd-lightbox .epd-bezel:hover { transform: none; }
+.epd-lightbox .epd-zoom-cue { display: none; }
+.epd-lightbox .epd-disconnected-overlay { font-size: 1.15rem; }
+.epd-lightbox .epd-refresh-title { font-size: 1.25rem; }
+.epd-lightbox .epd-refresh-sub { font-size: 0.92rem; }
+
+.epd-screen {
+  position: relative;
+  aspect-ratio: 4 / 3;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-epd-paper);
+  border: 1px solid #C9C5BA;
+  border-radius: 2px;
+  padding: 12px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  overflow: hidden;
+  color: #1F1C18;
+  font-family: var(--font-serif);
+}
+.epd-screen.disconnected { background: #D3D0C8; color: #6D6458; }
+.epd-screen.disconnected #epdCanvas { visibility: hidden; }
+
+.epd-disconnected-overlay {
+  position: absolute;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #5C564D;
+}
+.epd-screen.disconnected .epd-disconnected-overlay { display: flex; }
+
+.epd-refresh-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(236, 234, 226, 0.94);
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 12px;
+  gap: 6px;
+}
+.epd-refresh-overlay.visible {
+  display: flex;
+  animation: epdShimmer 1.8s ease-in-out infinite;
+}
+@keyframes epdShimmer {
+  0%, 100% { background-color: rgba(236, 234, 226, 0.94); }
+  50%      { background-color: rgba(214, 210, 200, 0.92); }
+}
+.epd-refresh-title { font-family: var(--font-serif); font-size: 0.78rem; color: var(--ink-walnut); margin: 0; }
+.epd-refresh-sub { font-family: var(--font-sans); font-size: 0.64rem; color: var(--ink-taupe); margin: 0; }
+
+/* ---------- Buttons ---------- */
+button {
+  font-family: var(--font-sans);
+  font-size: 0.9rem;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease, transform 0.08s ease;
+  padding: 10px 16px;
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+button:active:not(:disabled) { transform: translateY(1px); }
+button:disabled { opacity: 0.48; cursor: not-allowed; }
+.btn-primary { background: var(--accent-emerald); color: #FFFDFA; }
+.btn-primary:hover:not(:disabled) { background: var(--accent-emerald-hover); }
+.btn-secondary { background: var(--bg-card); color: var(--ink-walnut); border-color: var(--border-strong); }
+.btn-secondary:hover:not(:disabled) { background: var(--bg-subtle); }
+.btn-subtle { background: transparent; color: var(--ink-taupe); border-color: var(--border-stone); font-size: 0.8rem; font-weight: 500; padding: 6px 11px; }
+.btn-subtle:hover:not(:disabled) { background: var(--bg-subtle); color: var(--ink-walnut); }
+.btn-lg { padding: 11px 22px; font-size: 0.95rem; }
+.link-btn { background: none; border: none; padding: 0; color: var(--accent-emerald); font-size: 0.82rem; font-weight: 600; text-decoration: underline; cursor: pointer; }
+.toolbar-btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  padding: 0 14px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* ---------- Responsive 3-Column Controls Grid ---------- */
+.grid-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  margin-bottom: 18px;
+}
+.grid-controls .card {
+  margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
+}
+.card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.card h2 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 1.28rem;
+  font-weight: 600;
+  color: var(--ink-walnut);
+}
+
+.bday-date-section { margin-top: 12px; }
+
+.char-counter-inline {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--ink-taupe);
+}
+.char-counter-inline.near-limit { color: var(--accent-crimson); }
+
+.alarm-readout {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-stone);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.alarm-state-text { font-size: 1.05rem; font-weight: 600; color: var(--ink-walnut); }
+.alarm-sub-text { font-size: 0.76rem; color: var(--ink-taupe); margin-top: 2px; }
+
+
+
+.switch { position: relative; display: inline-block; width: 48px; height: 26px; flex-shrink: 0; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.slider { position: absolute; cursor: pointer; inset: 0; background-color: #CFC7B6; border-radius: 999px; transition: background-color 0.2s ease; }
+.slider::before { position: absolute; content: ""; height: 20px; width: 20px; left: 3px; bottom: 3px; background-color: #FFFDFA; border-radius: 50%; box-shadow: 0 1px 3px rgba(0,0,0,0.18); transition: transform 0.2s ease; }
+.switch input:checked + .slider { background-color: var(--accent-emerald); }
+.switch input:checked + .slider::before { transform: translateX(22px); }
+.switch input:disabled + .slider { opacity: 0.5; cursor: not-allowed; }
+
+label.field-label {
+  display: flex;
+  align-items: center;
+  min-height: 20px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--ink-taupe);
+  margin-bottom: 6px;
+}
+
+input[type="time"],
+input[type="date"],
+input[type="datetime-local"],
+input[type="text"],
+input[type="number"],
+select {
+  width: 100%;
+  padding: 9px 12px;
+  font-family: var(--font-sans);
+  font-size: 0.95rem;
+  color: var(--ink-walnut);
+  background: #FFFDFA;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+input:focus, select:focus {
+  outline: none;
+  border-color: var(--accent-emerald);
+  box-shadow: 0 0 0 3px rgba(30, 77, 64, 0.12);
+}
+input.mono-input { font-family: var(--font-mono); font-size: 0.86rem; }
+
+#bdayMsgInput {
+  display: block;
+  width: 100%;
+  font-family: var(--font-sans);
+  font-size: 0.92rem;
+  line-height: 1.4;
+  padding: 9px 12px;
+  color: var(--ink-walnut);
+  background: #FFFDFA;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  resize: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow-y: auto;
+}
+#bdayMsgInput:focus {
+  outline: none;
+  border-color: var(--accent-emerald);
+  box-shadow: 0 0 0 3px rgba(30, 77, 64, 0.12);
+}
+
+.form-row { display: flex; gap: 8px; align-items: stretch; }
+.form-row input { flex: 1; min-width: 0; }
+
+/* ---------- Refactored Daily Alarm Card Rows ---------- */
+.alarm-form-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.alarm-field {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* Row 1: 50-50 split for Time and Volume */
+.alarm-row-1 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: end;
+}
+
+/* Row 2: Song expands, Loops keeps compact current width */
+.alarm-row-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 84px;
+  gap: 12px;
+  align-items: end;
+}
+
+#alarmTimeInput,
+#alarmLoopsInput,
+#alarmSongSelect {
+  height: 42px;
+}
+
+#alarmVolumeInput {
+  width: 100%;
+  height: 42px;
+  margin: 0;
+  accent-color: var(--accent-emerald);
+  cursor: pointer;
+}
+
+#alarmLoopsInput {
+  text-align: center;
+  font-family: var(--font-mono);
+  padding: 0 6px;
+}
+
+#alarmLoopsInput::-webkit-inner-spin-button,
+#alarmLoopsInput::-webkit-outer-spin-button {
+  opacity: 1;
+  height: 28px;
+  cursor: pointer;
+}
+
+/* Row 3: Save button on its own bottom row */
+.card-footer-action {
+  margin-top: auto;
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.card-footer-action.alarm-action-row {
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.alarm-action-row button {
+  flex: 0 0 auto;
+}
+
+.alarm-action-row #previewAlarmBtn,
+.alarm-action-row #saveAlarmBtn {
+  width: 84px;
+  min-width: 84px;
+  max-width: 84px;
+}
+
+#saveAlarmBtn,
+#syncNowBtn,
+#saveBdayBtn {
+  height: 44px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+#saveAlarmBtn,
+#saveBdayBtn {
+  height: 44px;
+  width: 84px;
+  max-width: 100%;
+  padding: 0 16px;
+  white-space: nowrap;
+}
+
+.card-footer-action .note-text {
+  align-self: flex-start;
+  width: 100%;
+  text-align: center;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.live-clock-box { background: var(--bg-subtle); border: 1px solid var(--border-stone); border-radius: var(--radius-md); padding: 14px; text-align: center; }
+.live-time { font-family: var(--font-serif); font-size: 1.9rem; font-weight: 600; color: var(--ink-walnut); line-height: 1.15; }
+.live-date { font-size: 0.84rem; color: var(--ink-taupe); margin-top: 3px; }
+.tz-pill { display: inline-block; margin-top: 8px; padding: 3px 10px; font-size: 0.74rem; font-weight: 600; border-radius: 999px; background: var(--bg-card); border: 1px solid var(--border-stone); color: var(--accent-brass); }
+.note-text { margin-bottom: 20px; font-size: 0.78rem; color: var(--ink-taupe); line-height: 1.45; }
+
+.refresh-progress-bar { width: 100%; height: 5px; background: var(--border-stone); border-radius: 999px; overflow: hidden; margin-top: 10px; display: none; }
+.refresh-progress-bar.visible { display: block; }
+.refresh-progress-fill { height: 100%; width: 35%; background: var(--accent-brass); border-radius: 999px; animation: indeterminate 1.4s ease-in-out infinite; }
+@keyframes indeterminate { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
+
+/* ---------- Collapsible Advanced Drawer ---------- */
+details.advanced-card { background: var(--bg-card); border: 1px solid var(--border-stone); border-radius: var(--radius-lg); box-shadow: var(--shadow-card); overflow: hidden; }
+details.advanced-card summary { list-style: none; cursor: pointer; padding: 16px 24px; font-family: var(--font-serif); font-size: 1.06rem; font-weight: 600; color: var(--ink-walnut); display: flex; align-items: center; justify-content: space-between; user-select: none; }
+details.advanced-card summary::-webkit-details-marker { display: none; }
+details.advanced-card summary::after { content: "+"; font-family: var(--font-sans); font-size: 1.25rem; font-weight: 400; color: var(--accent-brass); line-height: 1; }
+details.advanced-card[open] summary { border-bottom: 1px solid var(--border-stone); }
+details.advanced-card[open] summary::after { content: "−"; }
+.advanced-body { padding: 20px 24px 24px; display: flex; flex-direction: column; gap: 20px; }
+.adv-section h3 { margin: 0 0 8px; font-size: 0.92rem; font-weight: 600; color: var(--ink-walnut); }
+.log-actions { display: flex; align-items: center; gap: 8px; }
+.checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 0.82rem; color: var(--ink-taupe); cursor: pointer; }
+.cmd-preview { margin-top: 8px; padding: 8px 11px; background: var(--bg-subtle); border: 1px solid var(--border-stone); border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: 0.82rem; color: var(--ink-walnut); word-break: break-all; }
+.serial-log { height: 170px; overflow-y: auto; background: #231F1B; color: #EAE3D5; border-radius: var(--radius-sm); padding: 10px 12px; font-family: var(--font-mono); font-size: 0.78rem; line-height: 1.5; }
+.log-line { white-space: pre-wrap; word-break: break-word; }
+.log-tx { color: #D8B979; }
+.log-rx { color: #DCE5DC; }
+.log-err { color: #E8968F; }
+.log-sys { color: #9C9386; font-style: italic; }
+
+.toast-stack {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 250;
+}
+
+.toast {
+  padding: 11px 15px;
+  border-radius: var(--radius-md);
+  background: var(--ink-walnut);
+  color: #FFFDFA;
+  font-size: 0.86rem;
+  font-weight: 500;
+  box-shadow: var(--shadow-toast);
+  opacity: 0;
+  transform: translateY(10px);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+.toast.visible { opacity: 1; transform: translateY(0); }
+.toast.success { background: var(--accent-emerald); }
+.toast.error   { background: var(--accent-crimson); }
+
+/* Tablet / smaller browser window: 2 columns */
+@media (max-width: 1040px) {
+  .grid-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid-controls .card:last-child { grid-column: 1 / -1; }
+  .card-footer-action { padding-top: 16px; align-items: flex-end; }
+  .alarm-save-row { align-items: stretch; }
+  #saveAlarmBtn, #syncNowBtn, #saveBdayBtn { width: auto; min-width: 90px; max-width: 100%; padding: 0 20px; }
+  #saveAlarmBtn { width: 100%; }
+}
+
+/* Mobile: 1 column */
+@media (max-width: 720px) {
+  .container { padding: 16px 12px 44px; }
+  .card { padding: 18px 16px; }
+  .grid-controls { grid-template-columns: 1fr; }
+  .grid-controls .card:last-child { grid-column: auto; }
+  .top-row { flex-direction: column; }
+  .header-card { height: auto; }
+  .banner-slot { min-height: 0; margin-top: 12px; }
+  #previewBanner, #errorBanner { position: static; display: none; visibility: visible; opacity: 1; }
+  #previewBanner.visible, #errorBanner.visible { display: block; }
+  .epd-card { width: 100%; height: auto; padding: 14px; }
+  .epd-slot { width: 100%; max-width: 320px; height: auto; margin: 0 auto; }
+  .epd-bezel { width: 100%; height: auto; min-height: 0; }
+  .toast-stack { left: 16px; right: 16px; max-width: none; }
+  .toast { left: auto; right: auto; max-width: none; }
+}
+=== END FILE: quote-clock/styles.css ===
+
+=== FILE: quote-clock/time_utils.js ===
+(() => {
+  "use strict";
+
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const MONTHS   = ["January", "February", "March", "April", "May", "June",
+                    "July", "August", "September", "October", "November", "December"];
+
+  function timeToWords(date) {
+    const ones = ["", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+                  "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+                  "seventeen", "eighteen", "nineteen"];
+    const tens = ["", "", "twenty", "thirty", "forty", "fifty"];
+
+    const h = date.getHours() % 12 || 12;
+    const m = date.getMinutes();
+
+    const hWord = ones[h];
+    if (m === 0) return `${hWord} o'clock`;
+    if (m < 10) return `${hWord} oh ${ones[m]}`;
+    if (m < 20) return `${hWord} ${ones[m]}`;
+    const t = Math.floor(m / 10);
+    const o = m % 10;
+    return o === 0 ? `${hWord} ${tens[t]}` : `${hWord} ${tens[t]}-${ones[o]}`;
+  }
+
+  function ordinal(d) {
+    if (d >= 11 && d <= 13) return `${d}th`;
+    switch (d % 10) {
+      case 1: return `${d}st`;
+      case 2: return `${d}nd`;
+      case 3: return `${d}rd`;
+      default: return `${d}th`;
+    }
+  }
+
+  function format12Hour(hhmm) {
+    const [hStr, mStr] = hhmm.split(":");
+    let h = parseInt(hStr, 10);
+    const m = parseInt(mStr, 10);
+    if (Number.isNaN(h) || Number.isNaN(m)) return hhmm;
+    const suffix = h >= 12 ? "PM" : "AM";
+    h = h % 12 || 12;
+    return `${h}:${pad2(m)} ${suffix}`;
+  }
+
+  function timeNowStamp() {
+    const d = new Date();
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  }
+
+  function isLocalDstActive(date) {
+    const y = date.getFullYear();
+    const stdOff = Math.max(new Date(y, 0, 1).getTimezoneOffset(), new Date(y, 6, 1).getTimezoneOffset());
+    return date.getTimezoneOffset() < stdOff;
+  }
+
+  function getShortTzName(date) {
+    try {
+      const parts = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(date);
+      const tz = parts.find((p) => p.type === "timeZoneName");
+      return tz ? tz.value : "Local";
+    } catch { return "Local"; }
+  }
+
+  function buildSyncNowCommand() {
+    const target = new Date(Date.now() + 2000);
+    const y = target.getFullYear(), m = target.getMonth(), d = target.getDate();
+    const H = target.getHours(), M = target.getMinutes(), S = target.getSeconds();
+    const stdOff = Math.max(new Date(y, 0, 1).getTimezoneOffset(), new Date(y, 6, 1).getTimezoneOffset());
+    const stUtc = new Date(Date.UTC(y, m, d, H, M - (stdOff - target.getTimezoneOffset()), S));
+    const isoW = stUtc.getUTCDay() === 0 ? 7 : stUtc.getUTCDay();
+    return `T${stUtc.getUTCFullYear()}-${pad2(stUtc.getUTCMonth() + 1)}-${pad2(stUtc.getUTCDate())} ` +
+           `${pad2(stUtc.getUTCHours())}:${pad2(stUtc.getUTCMinutes())}:${pad2(stUtc.getUTCSeconds())} ${isoW}`;
+  }
+
+  function nthSundayOfMonth(year, monthIndex0, n) {
+    const firstDay = new Date(Date.UTC(year, monthIndex0, 1)).getUTCDay();
+    return 1 + ((7 - firstDay) % 7) + (n - 1) * 7;
+  }
+
+  function evaluateUsDstLocal(y, m1, d, H) {
+    if (m1 < 3 || m1 > 11) return { isDst: false, isAmbiguous: false, isSkipped: false };
+    if (m1 > 3 && m1 < 11) return { isDst: true, isAmbiguous: false, isSkipped: false };
+    if (m1 === 3) {
+      const sun = nthSundayOfMonth(y, 2, 2);
+      if (d < sun || (d === sun && H < 2)) return { isDst: false, isAmbiguous: false, isSkipped: false };
+      return { isDst: true, isAmbiguous: false, isSkipped: d === sun && H === 2 };
+    }
+    const sun = nthSundayOfMonth(y, 10, 1);
+    if (d > sun || (d === sun && H >= 2)) return { isDst: false, isAmbiguous: false, isSkipped: false };
+    return { isDst: true, isAmbiguous: d === sun && H === 1, isSkipped: false };
+  }
+
+  function computeCustomCommand(val, autoDst) {
+    if (!val) return { cmd: "", warning: "" };
+    const [datePart, timePart] = val.split("T");
+    if (!datePart || !timePart) return { cmd: "", warning: "" };
+    const [y, m1, d] = datePart.split("-").map(Number);
+    const tParts = timePart.split(":").map(Number);
+    const H = tParts[0] || 0, M = tParts[1] || 0, S = tParts[2] || 0;
+    let outUtc = new Date(Date.UTC(y, m1 - 1, d, H, M, S));
+    let warning = "";
+    if (autoDst) {
+      const dst = evaluateUsDstLocal(y, m1, d, H);
+      if (dst.isAmbiguous) {
+        warning = "Note: 1:00–1:59 AM on the first Sunday in November occurs twice. Assuming EDT and subtracting 1 hour for Standard Time.";
+      } else if (dst.isSkipped) {
+        warning = "Note: 2:00–2:59 AM is skipped during Spring Forward. Converting as 1 hour earlier ST.";
+      }
+      if (dst.isDst) outUtc = new Date(Date.UTC(y, m1 - 1, d, H - 1, M, S));
+    }
+    const isoW = outUtc.getUTCDay() === 0 ? 7 : outUtc.getUTCDay();
+    const cmd = `T${outUtc.getUTCFullYear()}-${pad2(outUtc.getUTCMonth() + 1)}-${pad2(outUtc.getUTCDate())} ` +
+                `${pad2(outUtc.getUTCHours())}:${pad2(outUtc.getUTCMinutes())}:${pad2(outUtc.getUTCSeconds())} ${isoW}`;
+    return { cmd, warning };
+  }
+
+  window.TimeUtils = {
+    pad2,
+    WEEKDAYS,
+    MONTHS,
+    timeToWords,
+    ordinal,
+    format12Hour,
+    timeNowStamp,
+    isLocalDstActive,
+    getShortTzName,
+    buildSyncNowCommand,
+    nthSundayOfMonth,
+    evaluateUsDstLocal,
+    computeCustomCommand,
+  };
+})();
+=== END FILE: quote-clock/time_utils.js ===
+
+=== FILE: songs/song_registry.c ===
+#include "song_registry.h"
+#include "song_mardy_bum.h" // SONG_MARDY_BUM
+#include "song_song2.h"     // SONG_SONG2
+#include "song_oot_theme.h" // SONG_OOT_THEME
+#include "song_wnstl.h"     // SONG_WNSTL
+
+const song_entry_t SONG_LIST[] = {
+    { "Mardy Bum",                  &SONG_MARDY_BUM },
+    { "Song 2",                     &SONG_SONG2     },
+    { "Ocarina of Time Theme",      &SONG_OOT_THEME },
+    { "We're No Strangers to Love", &SONG_WNSTL     },
+};
+
+const size_t SONG_COUNT = sizeof(SONG_LIST) / sizeof(SONG_LIST[0]);
+=== END FILE: songs/song_registry.c ===
+
+=== FILE: songs/song_registry.h ===
+#pragma once
+#include <stdint.h>
+#include "song_types.h"
+
+typedef struct {
+    const char   *name;
+    const song_t *song;
+} song_entry_t;
+
+extern const song_entry_t SONG_LIST[];
+extern const size_t       SONG_COUNT;
+=== END FILE: songs/song_registry.h ===
+
+=== FILE: songs/song_types.h ===
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct {
+    uint16_t v[4]; // { MEL, C1, C2, C3 } — frequency in Hz, REST (0), or HOLD (0xFFFF)
+} tracker_row_t;
+
+typedef struct {
+    const tracker_row_t *rows;
+    size_t   row_count;
+    uint16_t step_ms;        // duration of one row in ms (e.g., 125 ms = 1/8 note @ 240 BPM or 1/16 @ 120)
+    uint8_t  voice_vol[4];   // per-voice volume 0..100 (maps to 0..50% PWM duty cycle)
+    uint16_t voice_gap_ms[4];// per-voice staccato gap in ms (0 = legato)
+} song_t;
+=== END FILE: songs/song_types.h ===
+

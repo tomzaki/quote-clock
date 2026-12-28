@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Quote Clock — Web Companion Interface</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="font_creep2.js" defer></script>
+  <script src="battery_icon.js" defer></script>
+  <script src="time_utils.js" defer></script>
+  <script src="epd_renderer.js" defer></script>
+  <script src="serial_protocol.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="container">
+    <!-- ================================================================
+         1. Top Row: Header Card + Separate Simulated EPD Card
+         ================================================================ -->
+    <div class="top-row">
+      <!-- Header & Connection Card -->
+      <section class="card header-card">
+        <div class="header-top">
+          <div class="brand">
+            <h1>Quote Clock</h1>
+            <p class="subtitle">Web Companion Interface</p>
+          </div>
+          <div id="statusPill" class="status-pill" aria-live="polite">
+            <span class="status-dot"></span>
+            <span id="statusText">Disconnected</span>
+          </div>
+        </div>
+
+        <hr class="brass-rule">
+
+        <div class="connect-actions">
+          <button id="connectBtn" class="toolbar-btn btn-primary" type="button">Connect Clock</button>
+          <button id="previewToggleBtn" class="toolbar-btn btn-subtle" type="button">Try Preview Mode</button>
+          <span id="unlockWrap" style="display:none;">
+            <button id="manualUnlockBtn" class="link-btn" type="button">Unlock controls</button>
+          </span>
+        </div>
+
+        <p class="hint-line">
+          If device does not show up, tap snooze after plugging in USB.
+        </p>
+
+        <div id="refreshProgressBar" class="refresh-progress-bar" aria-hidden="true">
+          <div class="refresh-progress-fill"></div>
+        </div>
+
+        <div class="banner-slot">
+          <div id="previewBanner" class="banner info" role="status">
+            <strong>Preview Mode</strong> — Simulation of connected clock including serial log.
+          </div>
+          <div id="errorBanner" class="banner error" role="alert"></div>
+        </div>
+      </section>
+
+      <!-- Separate Simulated EPD Card -->
+      <section class="card epd-card" aria-label="Simulated e-ink display">
+        <div id="epdSlot" class="epd-slot">
+          <div id="epdBezel" class="epd-bezel" role="button" tabindex="0" aria-label="Expand simulated e-ink display" title="Click to expand">
+            <div id="epdScreen" class="epd-screen disconnected">
+              <div class="epd-disconnected-overlay">No Device Connected...</div>
+
+              <canvas id="epdCanvas" width="400" height="300" style="width:100%; height:100%; image-rendering:pixelated; display:block;"></canvas>
+
+              <div id="epdRefreshOverlay" class="epd-refresh-overlay" aria-live="polite">
+                <p class="epd-refresh-title">Updating e-ink display&hellip;</p>
+                <p id="epdRefreshSub" class="epd-refresh-sub">15&ndash;20 seconds.</p>
+              </div>
+            </div>
+            <span class="epd-zoom-cue" aria-hidden="true">Click to expand</span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ================================================================
+         2. Main Controls Grid (3 cols >1040px, 2 cols 721–1040px, 1 col ≤720px)
+         ================================================================ -->
+    <div class="grid-controls">
+
+      <!-- Card A: Time & Date Sync -->
+      <section class="card" aria-labelledby="syncHeading">
+        <div class="card-title-row">
+          <h2 id="syncHeading">Time &amp; Date</h2>
+        </div>
+
+        <div class="live-clock-box">
+          <div id="liveTimeText" class="live-time">--:--:-- --</div>
+          <div id="liveDateText" class="live-date">Reading computer clock&hellip;</div>
+          <div id="tzPill" class="tz-pill">Local Time</div>
+        </div>
+
+        <div class="card-footer-action">
+          <p class="note-text" style="margin: 0 0 10px;">
+            US Daylight Saving Time is handled automatically.
+          </p>
+          <button id="syncNowBtn" class="btn-primary btn-lg" type="button" style="width:100%;" data-requires-conn>
+            Sync Time &amp; Date
+          </button>
+        </div>
+      </section>
+
+      <!-- Card B: Daily Alarm -->
+      <section class="card" aria-labelledby="alarmHeading">
+        <div class="card-title-row">
+          <h2 id="alarmHeading">Daily Alarm</h2>
+          <button id="refreshAlarmBtn" class="btn-subtle" type="button" data-requires-conn title="Query current alarm state (A?, L?, V?, SL?, S?)">
+            Refresh Status
+          </button>
+        </div>
+
+        <div class="alarm-readout">
+          <div>
+            <div id="alarmStateText" class="alarm-state-text">ON &middot; 5:00 AM</div>
+            <div id="alarmSubText" class="alarm-sub-text">Connect clock to read live status</div>
+          </div>
+          <label class="switch" title="Turn daily alarm on or off">
+            <input id="alarmToggle" type="checkbox" checked data-requires-conn>
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="alarm-form-rows">
+          <!-- Row 1: Time & Volume (50-50 split, aligned labels) -->
+          <div class="alarm-row-1">
+            <div class="alarm-field">
+              <label class="field-label" for="alarmTimeInput">Time</label>
+              <input id="alarmTimeInput" type="time" value="05:00" data-requires-conn>
+            </div>
+            <div class="alarm-field">
+              <label class="field-label" for="alarmVolumeInput">
+                Volume (<span id="alarmVolumeVal" class="char-counter-inline">70%</span>)
+              </label>
+              <input id="alarmVolumeInput" type="range" min="0" max="100" step="5" value="70" data-requires-conn aria-label="Alarm volume">
+            </div>
+          </div>
+
+          <!-- Row 2: Song (wide) & Loops (fixed current width) -->
+          <div class="alarm-row-2">
+            <div class="alarm-field">
+              <label class="field-label" for="alarmSongSelect">Song</label>
+              <select id="alarmSongSelect" data-requires-conn aria-label="Alarm song">
+                <option value="0">Mardy Bum</option>
+              </select>
+            </div>
+            <div class="alarm-field alarm-loops-col">
+              <label class="field-label" for="alarmLoopsInput">Loops</label>
+              <input id="alarmLoopsInput" type="number" min="1" max="10" step="1" value="3" data-requires-conn aria-label="Alarm loops (1 to 10)">
+            </div>
+          </div>
+        </div>
+
+        <!-- Row 3: Save button on its own bottom row -->
+        <div class="card-footer-action alarm-action-row">
+          <button id="previewAlarmBtn" class="btn-secondary" type="button" data-requires-conn>Preview</button>
+          <button id="saveAlarmBtn" class="btn-primary" type="button" data-requires-conn>Save</button>
+        </div>
+
+      </section>
+
+      <!-- Card C: Birthday Date & Message -->
+      <section class="card" aria-labelledby="birthdayHeading">
+        <div class="card-title-row">
+          <h2 id="birthdayHeading">Birthday</h2>
+          <button id="refreshBdayBtn" class="btn-subtle" type="button" data-requires-conn title="Query stored birthday &amp; message (B?, M?)">
+            Refresh Status
+          </button>
+        </div>
+
+        <label class="field-label" for="bdayMsgInput">
+          Message (<span id="msgCharCounter" class="char-counter-inline">29/96</span>)
+        </label>
+        <textarea id="bdayMsgInput" rows="2" maxlength="96" data-requires-conn aria-label="Birthday message">Happy Birthday, Jamie! &lt;3 Tom</textarea>
+
+        <div class="bday-date-section">
+          <label class="field-label" for="bdayDateInput">Date</label>
+          <input id="bdayDateInput" type="date" value="1992-03-02" data-requires-conn aria-label="Birthday year, month, and day">
+        </div>
+
+        <div class="card-footer-action alarm-action-row">
+          <button id="previewBdayBtn" class="btn-secondary" type="button" data-requires-conn>Preview</button>
+          <button id="saveBdayBtn" class="btn-primary" type="button" data-requires-conn>Save</button>
+        </div>
+        
+      </section>
+
+    </div>
+
+    <!-- ================================================================
+         3. Collapsible Advanced & Troubleshooting Drawer
+         ================================================================ -->
+    <details class="advanced-card">
+      <summary>Advanced &amp; Troubleshooting</summary>
+      <div class="advanced-body">
+        <div class="adv-section">
+          <h3>Set Custom Date &amp; Time</h3>
+          <div class="form-row">
+            <input id="customDtInput" type="datetime-local" step="1" data-requires-conn>
+            <button id="sendCustomDtBtn" class="btn-secondary" type="button" data-requires-conn>Send Custom Time</button>
+          </div>
+          <label class="checkbox-row">
+            <input id="autoDstCheckbox" type="checkbox" checked>
+            <span>Auto-convert to Standard Time (US DST rule) &mdash; uncheck to send raw ST for testing</span>
+          </label>
+          <div id="customDstWarning" class="banner info" style="margin-top:8px;"></div>
+          <div id="customCmdPreview" class="cmd-preview">Command preview: --</div>
+        </div>
+
+        <div class="adv-section">
+          <h3>Raw Serial Command</h3>
+          <div class="form-row">
+            <input id="rawCmdInput" class="mono-input" type="text" placeholder="e.g. A?, L?, V?, SL?, S?, K?, P?, Q?, B?, M?" data-requires-conn>
+            <button id="sendRawBtn" class="btn-secondary" type="button" data-requires-conn>Send</button>
+          </div>
+        </div>
+
+        <div class="adv-section">
+          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:6px; gap:10px;">
+            <h3 style="margin:0;">Live Serial Activity Log</h3>
+            <div class="log-actions">
+              <button id="copyLogBtn" class="btn-subtle" type="button">Copy Log</button>
+              <button id="clearLogBtn" class="btn-subtle" type="button">Clear Log</button>
+            </div>
+          </div>
+          <div id="serialLog" class="serial-log" role="log" aria-live="polite"></div>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <!-- Expandable EPD Lightbox Modal -->
+  <div id="epdLightbox" class="epd-lightbox" role="dialog" aria-modal="true" aria-label="Expanded e-ink display" aria-hidden="true">
+    <button id="epdLightboxClose" class="epd-lightbox-close" type="button" aria-label="Close expanded display">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+        <path d="M4 4l10 10M14 4L4 14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+    </button>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
