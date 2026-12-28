@@ -162,4 +162,4 @@ Commands are newline-terminated (`\n` or `\r`) at `115200` baud.
 
 ## License
 
-This project is licensed under the MIT License - see the \[LICENSE\](LICENSE) file for details.
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
