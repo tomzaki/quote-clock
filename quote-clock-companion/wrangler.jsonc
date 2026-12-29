@@ -1,0 +1,9 @@
+{
+  "name": "quote-clock-companion",
+  "compatibility_date": "2026-12-29",
+  "assets": {
+    "directory": "."
+  },
+  "workers_dev": true,
+  "preview_urls": true
+}
