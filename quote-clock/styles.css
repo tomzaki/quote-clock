@@ -298,9 +298,10 @@ html, body {
 .epd-lightbox-close svg { display: block; }
 .epd-lightbox-close:hover { background: #2A241E; border-color: rgba(255, 253, 250, 0.5); }
 .epd-lightbox .epd-bezel {
-  width: min(760px, 92vw);
-  height: auto;
-  max-height: 86vh;
+  width: 832px;  /* 800px canvas + 16px*2 bezel padding */
+  height: 632px; /* 600px canvas + 16px*2 bezel padding */
+  max-width: 96vw;
+  max-height: 92vh;
   padding: 16px;
   border-radius: 16px;
   cursor: default;
@@ -312,6 +313,7 @@ html, body {
 .epd-lightbox .epd-disconnected-overlay { font-size: 1.15rem; }
 .epd-lightbox .epd-refresh-title { font-size: 1.25rem; }
 .epd-lightbox .epd-refresh-sub { font-size: 0.92rem; }
+.epd-lightbox .epd-screen { padding: 0; border: none; }
 
 .epd-screen {
   position: relative;

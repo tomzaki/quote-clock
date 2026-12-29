@@ -160,6 +160,8 @@
                                     displayMode = "BWR", birthdayMsg = "" }) {
     if (!canvas || !window.FONT_CREEP2 || !window.BATTERY_TILES) return;
     const ctx = canvas.getContext("2d");
+    ctx.save();
+    ctx.setTransform(2, 0, 0, 2, 0, 0); // maps 400x300 coordinates to 800x600 buffer
     const accent = (displayMode === "BW") ? EPD_COLORS.gray : EPD_COLORS.red;
 
     // Clear to e-ink paper white
@@ -253,4 +255,7 @@
     EPD_COLORS,
     renderEpdCanvas,
   };
+  
+  ctx.restore();
+
 })();
